@@ -89,9 +89,10 @@ x11rb = { version = "0.13", features = ["randr"] }
 wl-clipboard-rs = "0.9"
 wayland-client = "0.31"
 
-# nusb 0.2.7 with one change: on Linux it reaps the transfers that complete
-# after the kernel reports the device as disconnected. See
-# vendor/nusb/UPSTREAM.md.
+# nusb 0.2.7 with two changes: on Linux it reaps the transfers that complete
+# after the kernel reports the device as disconnected, and on Windows it
+# opens a WinUSB interface that has no DeviceInterfaceGUID in the registry.
+# See vendor/nusb/UPSTREAM.md.
 [patch.crates-io]
 nusb = { path = "vendor/nusb" }
 
