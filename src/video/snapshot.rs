@@ -40,6 +40,7 @@ const RGB_BYTES: usize = 3;
 pub struct Picture {
     width: usize,
     height: usize,
+    source_size: (usize, usize),
     pixels: Pixels,
 }
 
@@ -60,6 +61,7 @@ impl Picture {
         (data.len() >= layout.buffer_len()).then_some(Self {
             width: layout.width,
             height: layout.height,
+            source_size: (layout.width, layout.height),
             pixels: Pixels::Nv12 { data, layout },
         })
     }
@@ -67,13 +69,21 @@ impl Picture {
     /// A scanout that is mapped as XRGB8888. None when `data` is too short
     /// for the size.
     #[cfg(any(target_os = "linux", test))]
-    pub fn bgrx(data: Vec<u8>, width: usize, height: usize, stride: usize) -> Option<Self> {
-        let rows_fit = stride >= width * 4 && data.len() >= stride * height;
-        (width > 0 && height > 0 && rows_fit).then_some(Self {
-            width,
-            height,
-            pixels: Pixels::Bgrx { data, stride },
-        })
+    pub fn bgrx(
+        data: Vec<u8>,
+        source_size: (usize, usize),
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> Option<Self> {
+        let (source_width, source_height) = source_size;
+        let rows_fit = stride >= source_width * 4 && data.len() >= stride * source_height;
+        (width > 0 && width <= source_width && height > 0 && height <= source_height && rows_fit)
+            .then_some(Self {
+                width,
+                height,
+                source_size,
+                pixels: Pixels::Bgrx { data, stride },
+            })
     }
 
     fn rgb(&self, x: usize, y: usize) -> [u8; RGB_BYTES] {
@@ -114,16 +124,37 @@ impl Picture {
     /// not larger than the area, and each of its pixels is the average of
     /// the pixels of the picture that it covers.
     fn image(&self, area: ScreenRect, (width, height): (usize, usize)) -> Vec<u8> {
-        let from = |start: u16, length: u16, index: usize, count: usize| {
-            usize::from(start) + index * usize::from(length) / count
+        // Requests use encoded-frame coordinates, while the mapped scanout
+        // can be larger. Map the crop boundaries before averaging pixels.
+        let from = |start: u16, length: u16, index: usize, count: usize, frame, source| {
+            let edge = usize::from(start) + index * usize::from(length) / count;
+            edge * source / frame
+        };
+        let row_at = |row| {
+            from(
+                area.y,
+                area.height,
+                row,
+                height,
+                self.height,
+                self.source_size.1,
+            )
+        };
+        let column_at = |column| {
+            from(
+                area.x,
+                area.width,
+                column,
+                width,
+                self.width,
+                self.source_size.0,
+            )
         };
         let mut image = Vec::with_capacity(width * height * RGB_BYTES);
         for row in 0..height {
-            let rows =
-                from(area.y, area.height, row, height)..from(area.y, area.height, row + 1, height);
+            let rows = row_at(row)..row_at(row + 1);
             for column in 0..width {
-                let columns = from(area.x, area.width, column, width)
-                    ..from(area.x, area.width, column + 1, width);
+                let columns = column_at(column)..column_at(column + 1);
                 // One pixel of the image can cover a whole 8K scanout, whose
                 // sum does not fit 32 bits.
                 let mut sum = [0_u64; RGB_BYTES];
@@ -422,7 +453,7 @@ mod tests {
                 data[y * stride + x * 4..][..3].copy_from_slice(&[blue, green, red]);
             }
         }
-        Picture::bgrx(data, width, height, stride).unwrap()
+        Picture::bgrx(data, (width, height), stride, (width, height)).unwrap()
     }
 
     #[test]
@@ -478,6 +509,19 @@ mod tests {
             picture.image(rect(0, 0, 3, 1), (2, 1)),
             [0, 0, 200, 15, 0, 200]
         );
+    }
+
+    #[test]
+    fn a_scaled_snapshot_uses_stream_coordinates() {
+        let mut picture = bgrx(8, 6, |x, y| [x as u8 * 10, y as u8 * 10, 200]);
+        picture.width = 4;
+        picture.height = 3;
+        let crop = rect(1, 1, 2, 1);
+        assert_eq!(picture.image(crop, (2, 1)), [25, 25, 200, 45, 25, 200]);
+        let messages = answer(&request(Some(crop), (0, 0)), false, &picture).unwrap();
+        assert_eq!(messages[0].frame, (4, 3));
+        assert_eq!(messages[0].area, crop);
+        assert_eq!(messages[0].size, (2, 1));
     }
 
     #[test]

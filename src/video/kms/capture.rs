@@ -23,6 +23,8 @@ extern "C" {
         gop: i32,
         failure: *mut i32,
     ) -> *mut c_void;
+    fn kms_vaapi_snapshot_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32)
+        -> i32;
     fn kms_vaapi_dimensions(handle: *mut c_void, width: *mut i32, height: *mut i32) -> i32;
     fn kms_vaapi_set_rate(handle: *mut c_void, framerate: i32, kbs: i32) -> i32;
     fn kms_vaapi_next(
@@ -64,6 +66,7 @@ type NewEncoder =
 struct Functions {
     new_encoder: NewEncoder,
     dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
+    snapshot_dimensions: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32,
     set_rate: unsafe extern "C" fn(*mut c_void, i32, i32) -> i32,
     next: unsafe extern "C" fn(*mut c_void, PacketCallback, *const c_void, i32) -> i32,
     snapshot: unsafe extern "C" fn(*mut c_void, *mut u8, usize, i32) -> i32,
@@ -74,6 +77,7 @@ struct Functions {
 const VAAPI: Functions = Functions {
     new_encoder: kms_vaapi_new_encoder,
     dimensions: kms_vaapi_dimensions,
+    snapshot_dimensions: kms_vaapi_snapshot_dimensions,
     set_rate: kms_vaapi_set_rate,
     next: kms_vaapi_next,
     snapshot: kms_vaapi_snapshot,
@@ -84,6 +88,7 @@ const VAAPI: Functions = Functions {
 const NVENC: Functions = Functions {
     new_encoder: kms_nvenc_new_encoder,
     dimensions: kms_nvenc_dimensions,
+    snapshot_dimensions: kms_nvenc_dimensions,
     set_rate: kms_nvenc_set_rate,
     next: kms_nvenc_next,
     snapshot: kms_nvenc_snapshot,
@@ -335,11 +340,18 @@ impl KmsEncoder {
         Pull::from_code(code)
     }
 
+    pub fn snapshot_size(&self) -> (usize, usize) {
+        let (mut width, mut height) = (0, 0);
+        unsafe { (self.functions.snapshot_dimensions)(self.handle, &mut width, &mut height) };
+        (width as usize, height as usize)
+    }
+
     /// Reads the current scanout as XRGB8888 rows of `width` * 4 bytes, with
     /// the pointer on top when `pointer` is true. None when the read failed;
     /// the log says why.
     pub fn snapshot(&mut self, pointer: bool) -> Option<Vec<u8>> {
-        let mut pixels = vec![0; self.width as usize * self.height as usize * 4];
+        let (width, height) = self.snapshot_size();
+        let mut pixels = vec![0; width * height * 4];
         let code = unsafe {
             (self.functions.snapshot)(
                 self.handle,

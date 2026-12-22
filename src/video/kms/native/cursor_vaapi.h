@@ -27,11 +27,12 @@ class CursorVpp {
     av_buffer_unref(&frames);
   }
 
-  int init(AVBufferRef *input, int width, int height, const char *render_node) {
+  int init(AVBufferRef *input, int width, int height, int output_width,
+           int output_height, const char *render_node) {
     auto source = reinterpret_cast<AVHWFramesContext *>(input->data);
     auto va = static_cast<AVVAAPIDeviceContext *>(source->device_ctx->hwctx);
     display = va->display;
-    frames = make_frames(source->device_ref, AV_PIX_FMT_NV12, width, height);
+    frames = make_frames(source->device_ref, AV_PIX_FMT_NV12, output_width, output_height);
     if (!frames)
       return AVERROR(ENOMEM);
     if (!ok(vaCreateConfig(display, VAProfileNone, VAEntrypointVideoProc,
@@ -76,7 +77,8 @@ class CursorVpp {
     VAProcPipelineParameterBuffer params = {};
     params.surface = desktop_surface;
     params.surface_region = &desktop;
-    params.output_region = &desktop;
+    VARectangle encoded = {0, 0, uint16_t(output->width), uint16_t(output->height)};
+    params.output_region = &encoded;
     params.output_background_color = 0xff000000;
     params.surface_color_standard = VAProcColorStandardNone;
     params.output_color_standard = VAProcColorStandardBT601;

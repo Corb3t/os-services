@@ -338,10 +338,15 @@ impl KmsPipeline {
         let live = self.live.as_mut();
         self.snapshots.serve(|| {
             let capture = &mut live?.capture;
-            let (width, height) = (capture.width as usize, capture.height as usize);
+            let (width, height) = capture.snapshot_size();
             let pixels = capture.snapshot(true);
             failed = pixels.is_none();
-            Picture::bgrx(pixels?, width, height, width * 4)
+            Picture::bgrx(
+                pixels?,
+                (width, height),
+                width * 4,
+                (capture.width as usize, capture.height as usize),
+            )
         });
         if failed {
             self.snapshots.read_failed();

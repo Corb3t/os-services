@@ -82,6 +82,8 @@ AVPixelFormat drm_pixel_format(uint32_t fourcc) {
 
 struct KmsEncoder {
   KmsCapture capture;
+  int output_width = 0;
+  int output_height = 0;
   AVBufferRef *device_ref = nullptr;
   AVBufferRef *frames_ref = nullptr;
   AVFilterGraph *graph = nullptr;
@@ -173,7 +175,7 @@ KmsOpenFailure build_frames(KmsEncoder *self, const drmtap_dmabuf_desc &desc) {
 KmsOpenFailure open_software(KmsEncoder *self) {
   self->fps = std::min(self->fps, Openh264::kMaxFps);
   auto software = std::make_unique<Openh264>();
-  if (!software->open(self->capture.width, self->capture.height, self->fps, self->kbs))
+  if (!software->open(self->output_width, self->output_height, self->fps, self->kbs))
     return KMS_ENCODER_UNAVAILABLE;
   self->software = std::move(software);
   self->encoder_name = "openh264";
@@ -239,6 +241,7 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
 
   if (self->cursor.init(av_buffersink_get_hw_frames_ctx(self->sink),
                          self->capture.width, self->capture.height,
+                         self->output_width, self->output_height,
                          self->capture.lib->render_node(self->capture.ctx)) < 0)
     return KMS_PIPELINE_FAILED;
 
@@ -252,8 +255,8 @@ KmsOpenFailure build_graph(KmsEncoder *self) {
   // before retrying drivers that expose only the full-power entrypoint.
   for (int low_power : {1, 0}) {
     self->encoder = avcodec_alloc_context3(codec);
-    self->encoder->width = self->capture.width;
-    self->encoder->height = self->capture.height;
+    self->encoder->width = self->output_width;
+    self->encoder->height = self->output_height;
     self->encoder->pix_fmt = AV_PIX_FMT_VAAPI;
     self->encoder->time_base = av_make_q(1, 1000000);
     self->encoder->framerate = av_make_q(self->fps, 1);
@@ -511,8 +514,26 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
   // everything is built here rather than off the first streamed frame: an
   // encoder this machine cannot open should fail the open, not frame one.
   *failure = build_frames(self, first.desc);
-  if (*failure == KMS_OPENED)
+  if (*failure == KMS_OPENED) {
+    self->output_width = self->capture.width;
+    self->output_height = self->capture.height;
+    // Match the advertised video capabilities in src/protocol/mod.rs.
+    constexpr int max_width = 3840;
+    constexpr int max_height = 2160;
+    if (self->output_width > max_width || self->output_height > max_height) {
+      // Fit the scanout proportionally. NV12 requires even dimensions.
+      const int width = self->output_width;
+      const int height = self->output_height;
+      if (int64_t(max_width) * height <= int64_t(max_height) * width) {
+        self->output_width = max_width;
+        self->output_height = std::max(2, int(int64_t(height) * max_width / width) & ~1);
+      } else {
+        self->output_width = std::max(2, int(int64_t(width) * max_height / height) & ~1);
+        self->output_height = max_height;
+      }
+    }
     *failure = build_graph(self);
+  }
   self->capture.release(first);
   if (*failure != KMS_OPENED) {
     destroy(self);
@@ -527,10 +548,17 @@ void *kms_vaapi_new_encoder(const char *device, uint32_t connector_id, const cha
   return self;
 }
 
-int32_t kms_vaapi_dimensions(void *handle, int32_t *width, int32_t *height) {
+int32_t kms_vaapi_snapshot_dimensions(void *handle, int32_t *width, int32_t *height) {
   auto self = static_cast<KmsEncoder *>(handle);
   *width = self->capture.width;
   *height = self->capture.height;
+  return 0;
+}
+
+int32_t kms_vaapi_dimensions(void *handle, int32_t *width, int32_t *height) {
+  auto self = static_cast<KmsEncoder *>(handle);
+  *width = self->output_width;
+  *height = self->output_height;
   return 0;
 }
 
