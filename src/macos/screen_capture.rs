@@ -5,6 +5,7 @@ use crate::video::nv12::Nv12Layout;
 use std::{
     ffi::{c_char, c_void, CStr},
     io,
+    sync::mpsc,
     time::Duration,
 };
 
@@ -35,7 +36,11 @@ extern "C" {
         uv_stride: usize,
     ) -> i32;
     fn guest_capture_release_frame(frame: *mut c_void);
-    fn guest_capture_stop(handle: *mut c_void);
+    fn guest_capture_pause(
+        handle: *mut c_void,
+        context: *mut c_void,
+        done: extern "C" fn(*mut c_void, i32),
+    );
 }
 
 pub struct ScreenCapture {
@@ -63,6 +68,24 @@ impl ScreenCapture {
             return Err(io::Error::other(message(&error)));
         }
         Ok(Self { handle })
+    }
+
+    /// Consume the handle once. The stop may complete in a later USB session.
+    pub fn stop(mut self) -> mpsc::Receiver<bool> {
+        self.begin_stop()
+    }
+
+    fn begin_stop(&mut self) -> mpsc::Receiver<bool> {
+        extern "C" fn done(context: *mut c_void, stopped: i32) {
+            // SAFETY: the completion owns the sender passed below and
+            // ScreenCaptureKit invokes it exactly once.
+            let reply = unsafe { Box::from_raw(context.cast::<mpsc::Sender<bool>>()) };
+            let _ = reply.send(stopped != 0);
+        }
+        let (reply, stopped) = mpsc::channel();
+        let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
+        unsafe { guest_capture_pause(handle, Box::into_raw(Box::new(reply)).cast(), done) };
+        stopped
     }
 
     /// The newest frame, waiting up to `timeout` for one.
@@ -137,7 +160,11 @@ impl Drop for Frame {
 
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
-        unsafe { guest_capture_stop(self.handle) };
+        // Ordinary teardown (fault or display change) keeps its bounded
+        // wait. An explicit pause took the handle and waits on the link.
+        if !self.handle.is_null() {
+            let _ = self.begin_stop().recv_timeout(Duration::from_secs(10));
+        }
     }
 }
 

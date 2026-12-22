@@ -112,9 +112,11 @@ fn serve(shutdown: &AtomicBool) {
     }
     #[cfg(target_os = "linux")]
     let mut usb_access = usb_access::UsbAccess::default();
+    // A native stop can outlive the USB session that requested it.
+    let mut capture_stop = Default::default();
     let mut log = ErrorLog::default();
     while !shutdown.load(Ordering::Relaxed) {
-        let mut error = match session::run(shutdown, installation.as_ref()) {
+        let mut error = match session::run(shutdown, installation.as_ref(), &mut capture_stop) {
             Ok(None) => continue,
             Ok(Some(update)) => match update.install() {
                 Ok(()) => std::process::exit(supervisor::update::restart_status()),

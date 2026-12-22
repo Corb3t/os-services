@@ -232,16 +232,18 @@ void guest_capture_release_frame(void *frame) {
     CVPixelBufferRelease((CVPixelBufferRef)frame);
 }
 
-// Stops the stream and frees it. A stop that takes longer than the wait
-// keeps the capture alive until it finishes.
-void guest_capture_stop(void *handle) {
+// A requested pause waits for the actual completion, even if the KVM has
+// already timed out and switched to HDMI. The handler owns the capture and
+// calls the Rust completion exactly once.
+void guest_capture_pause(void *handle, void *context, void (*done)(void *, int32_t)) {
     @autoreleasepool {
         GuestCapture *capture = CFBridgingRelease(handle);
-        dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
-        [capture.stream stopCaptureWithCompletionHandler:^(NSError *__unused err) {
+        [capture.stream stopCaptureWithCompletionHandler:^(NSError *err) {
           (void)capture;
-          dispatch_semaphore_signal(stopped);
+          // The display can disappear before our request reaches the stream.
+          BOOL stopped = err == nil || ([err.domain isEqualToString:SCStreamErrorDomain] &&
+                                        err.code == SCStreamErrorAttemptToStopStreamState);
+          done(context, stopped);
         }];
-        dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, kWaitSeconds * NSEC_PER_SEC));
     }
 }

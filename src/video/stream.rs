@@ -55,6 +55,7 @@ pub fn stream_video(
     let configured = worker.configure(request(selector, width, height, config), link)?;
     log_startup(startup, "encoder_ready");
     let source = Source::open(display, &configured)?;
+    link.capture_stop.failed = false;
     log_startup(startup, "capturer_ready");
     eprintln!(
         "usb={device} display={width}x{height} encoder={encoder_label} bitrate={}kbit/s native_fps={FPS}",
@@ -189,7 +190,7 @@ impl VideoStream<'_, '_> {
             if !self.handle(record)? {
                 return Ok(());
             }
-            if self.source.needs_new_capturer() && !self.renew_capturer()? {
+            if !self.reconfigure && self.source.needs_new_capturer() && !self.renew_capturer()? {
                 return Ok(());
             }
         }
@@ -225,6 +226,7 @@ impl VideoStream<'_, '_> {
         self.source.close();
         let bitrate = self.configure_encoder()?;
         self.source.reopen(display)?;
+        self.link.capture_stop.failed = false;
         eprintln!(
             "capture display reconfigured: {}x{} bitrate={bitrate}kbit/s",
             self.width, self.height
@@ -250,12 +252,18 @@ impl VideoStream<'_, '_> {
                 self.source.keyframe_requested();
             }
             Some(ControlRecord::Config(config)) if !config.video_enabled => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.link.capture_stop.pending = Some(self.source.pause());
+                }
+                #[cfg(not(target_os = "macos"))]
+                self.source.close();
                 let Some(config) = wait_for_video_enabled(config, self.worker, self.link)? else {
                     return Ok(false);
                 };
                 self.config = config;
-                // The KVM re-plugs the display when video is enabled again;
-                // the next pass places it once its mode settles.
+                // The display may have changed while capture was off.
+                // Reopen it on the next pass, after its mode settles.
                 self.reconfigure = true;
                 self.mode_due = mode_window(self.sets_mode);
                 self.presented = true;
@@ -309,20 +317,40 @@ impl VideoStream<'_, '_> {
     }
 }
 
-/// Holds while the KVM has video disabled. The worker drops the encoder,
-/// and with it any capture, before it acknowledges: the KVM removes the
-/// display right after, and no capture may hold the scanout while the
-/// desktop loses its monitor. Pings and the other services go on meanwhile.
-fn wait_for_video_enabled(
+/// The worker drops the encoder and the Linux capture before it reports
+/// video disabled. The KVM can then remove the display or keep it connected
+/// between viewers. Pings and the other services continue while we wait.
+pub(crate) fn wait_for_video_enabled(
     mut config: VideoConfig,
     worker: &Worker,
     link: &mut ControlLink,
 ) -> Result<Option<VideoConfig>, Box<dyn Error>> {
+    let confirmed = if link.capture_stop.pending.is_some() {
+        // Clear the encoder, cached picture and pending snapshots before
+        // serving requests during the native stop. Only the status waits.
+        worker.stop_capture(None, false, link)?;
+        let Some(stopped) = link.wait_for_capture_stop(worker) else {
+            return Ok(None);
+        };
+        if let Some(next) = link.config_after_stop() {
+            // A reconnect may already have sent a newer configuration.
+            // Report the requested stop before resuming the stream.
+            if stopped && !config.video_enabled && next.video_enabled {
+                worker.stop_capture(Some(config), false, link)?;
+            }
+            config = next;
+        }
+        stopped
+    } else {
+        !link.capture_stop.failed
+    };
     if !config.video_enabled {
         eprintln!("the KVM has video off; waiting for it to turn video on");
     }
     while !config.video_enabled {
-        worker.stop_capture(config, false, link)?;
+        if confirmed {
+            worker.stop_capture(Some(config), false, link)?;
+        }
         let next = link.serve_until(worker, |record| {
             Ok(match record {
                 Some(ControlRecord::Config(next)) => Some(next),

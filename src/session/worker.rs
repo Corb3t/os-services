@@ -116,9 +116,9 @@ enum VideoCommand {
         config: VideoConfig,
         reply: Reply<bool>,
     },
-    /// Drops the encoder and capture, then reports video disabled.
+    /// Only confirm a stop if the stream also released its capturer.
     Stop {
-        config: VideoConfig,
+        config: Option<VideoConfig>,
         display_unavailable: bool,
         reply: Reply<()>,
     },
@@ -375,8 +375,9 @@ impl Wire {
                 reply,
             } => {
                 video.stop();
-                let written =
-                    self.write_disabled_status(config.layout, config.codec, display_unavailable);
+                let written = config.map_or(Ok(()), |config| {
+                    self.write_disabled_status(config.layout, config.codec, display_unavailable)
+                });
                 let _ = reply.send(written);
             }
             VideoCommand::KeyframeRequest if self.failed() => {}
@@ -570,11 +571,11 @@ impl Worker {
         )
     }
 
-    /// Stops capture and reports video disabled; `display_unavailable` marks
-    /// a display that is asleep.
+    /// Stop the encoder and discard snapshots. With no config, defer the
+    /// disabled status until the platform confirms the capture stopped.
     pub fn stop_capture(
         &self,
-        config: VideoConfig,
+        config: Option<VideoConfig>,
         display_unavailable: bool,
         link: &mut ControlLink,
     ) -> Result<(), Box<dyn Error>> {
