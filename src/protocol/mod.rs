@@ -33,6 +33,7 @@ const TERMINAL_SERVICE: u16 = 3;
 const FILE_SERVICE: u16 = 4;
 const UPDATE_SERVICE: u16 = 5;
 const ACCESSIBILITY_SERVICE: u16 = 6;
+const STATUS_SERVICE: u16 = 7;
 
 const SESSION_HELLO: u16 = 1;
 const SESSION_READY: u16 = 2;
@@ -86,6 +87,11 @@ const ACCESSIBILITY_CAPABILITIES: u16 = 1;
 const ACCESSIBILITY_GET: u16 = 2;
 const ACCESSIBILITY_TREE: u16 = 3;
 
+const STATUS_CAPABILITIES: u16 = 1;
+const STATUS_GET: u16 = 2;
+const STATUS_CONFIG: u16 = 3;
+const STATUS_SNAPSHOT: u16 = 4;
+
 /// Every message starts with service, kind and payload length.
 const ENVELOPE_LEN: usize = 8;
 const MAX_CONTROL_PAYLOAD: usize = 64 << 10;
@@ -122,6 +128,25 @@ pub const VIDEO_IMAGE_MAX_DATA: usize = MAX_CONTROL_PAYLOAD - 24;
 pub const VIDEO_IMAGE_MAX_BYTES: usize = 4 << 20;
 /// The longest name and value of an element and title of a window.
 pub const ACCESSIBILITY_MAX_TEXT: usize = 256;
+/// The largest status.snapshot JSON body, matching jetkvm-mini.
+pub const STATUS_MAX_JSON: usize = 4096;
+/// Shortest and longest push intervals accepted in status.config (seconds).
+pub const STATUS_MIN_INTERVAL_SEC: u32 = 5;
+pub const STATUS_MAX_INTERVAL_SEC: u32 = 60;
+
+pub const STATUS_GROUP_SYSTEM: u32 = 1 << 0;
+pub const STATUS_GROUP_COMPUTE: u32 = 1 << 1;
+pub const STATUS_GROUP_STORAGE: u32 = 1 << 2;
+pub const STATUS_GROUP_NETWORK: u32 = 1 << 3;
+pub const STATUS_GROUP_POWER: u32 = 1 << 4;
+pub const STATUS_GROUP_THERMAL: u32 = 1 << 5;
+pub const STATUS_GROUP_TOP_PROCS: u32 = 1 << 6;
+pub const STATUS_GROUPS_DEFAULT: u32 = STATUS_GROUP_SYSTEM
+    | STATUS_GROUP_COMPUTE
+    | STATUS_GROUP_STORAGE
+    | STATUS_GROUP_NETWORK
+    | STATUS_GROUP_POWER
+    | STATUS_GROUP_THERMAL;
 
 const MAX_DIMENSION: u32 = 16384;
 const MAX_FPS: u32 = 240;
@@ -583,6 +608,122 @@ pub struct VideoImage {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusCapabilities {
+    pub snapshot: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusRequest {
+    pub request_id: u32,
+    pub group_mask: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusConfig {
+    pub interval_sec: u32,
+    pub group_mask: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusCode {
+    Ok = 0,
+    Unavailable = 1,
+    Failed = 2,
+    Busy = 3,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StatusSystem {
+    pub uptime_sec: Option<u64>,
+    pub session_locked: Option<bool>,
+    pub sensitive_context: Option<bool>,
+    pub hostname: Option<String>,
+    pub os_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StatusCompute {
+    pub cpu_x10: Option<u16>,
+    pub load1m_x100: Option<u32>,
+    pub mem_bytes: Option<(u64, u64)>,
+    pub mem_pressure: Option<u8>,
+    pub gpu_x10: Option<u16>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusStorageEntry {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub mount: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusNetworkEntry {
+    pub iface_type: u8,
+    pub link_up: bool,
+    pub default_route: bool,
+    pub rates_bps: Option<(u64, u64)>,
+    pub ip: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StatusPower {
+    pub on_ac: Option<bool>,
+    pub charging: Option<bool>,
+    pub battery_pct: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StatusThermal {
+    pub thermal_state: Option<u8>,
+    pub cpu_temp_c_x10: Option<i16>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusProcEntry {
+    pub cpu_x10: u16,
+    pub mem_bytes: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StatusRecord {
+    System(StatusSystem),
+    Compute(StatusCompute),
+    Storage(Vec<StatusStorageEntry>),
+    Network(Vec<StatusNetworkEntry>),
+    Power(StatusPower),
+    Thermal(StatusThermal),
+    TopProcs(Vec<StatusProcEntry>),
+}
+
+#[cfg(test)]
+impl StatusRecord {
+    pub fn group_id(&self) -> u8 {
+        match self {
+            Self::System(_) => 0,
+            Self::Compute(_) => 1,
+            Self::Storage(_) => 2,
+            Self::Network(_) => 3,
+            Self::Power(_) => 4,
+            Self::Thermal(_) => 5,
+            Self::TopProcs(_) => 6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusSnapshot {
+    pub request_id: u32,
+    pub status: StatusCode,
+    pub partial: bool,
+    pub sample_window_ms: u16,
+    pub sample_age_ms: u32,
+    pub records: Vec<StatusRecord>,
+}
+
 /// One answer from the sender's services.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceReply {
@@ -593,6 +734,7 @@ pub enum ServiceReply {
     Update(UpdateReply),
     Accessibility(AccessibilityTree),
     VideoImage(VideoImage),
+    Status(StatusSnapshot),
 }
 
 /// A service registering itself with the KVM, or withdrawing. A service
@@ -607,6 +749,7 @@ pub enum Registration {
     File(FileCapabilities),
     Update(UpdatePackage),
     Accessibility { tree: bool },
+    Status(StatusCapabilities),
 }
 
 /// The session policy from session.config.
@@ -631,6 +774,10 @@ pub struct SessionSettings {
     /// The KVM accepts the snapshot flag in video.capabilities.
     #[serde(default)]
     pub video_snapshot: bool,
+    /// The KVM takes the status service and allows it. Accepts both "status"
+    /// (jetkvm-mini) and "status_enabled".
+    #[serde(default, alias = "status")]
+    pub status_enabled: bool,
 }
 
 /// A record the KVM sends to the sender.
@@ -675,6 +822,8 @@ pub enum ControlRecord {
     Update(UpdateRecord),
     AccessibilityGet(AccessibilityRequest),
     VideoSnapshot(SnapshotRequest),
+    StatusGet(StatusRequest),
+    StatusConfig(StatusConfig),
 }
 
 impl ControlRecord {

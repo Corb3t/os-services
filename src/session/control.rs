@@ -7,7 +7,7 @@ use crate::approval::Approval;
 use crate::protocol::{
     ControlRecord, NotApproved, ServiceReply, SessionSettings, UsbRx, VideoConfig,
 };
-use crate::services::{accessibility, clipboard, file_transfer, terminal, update};
+use crate::services::{accessibility, clipboard, file_transfer, status, terminal, update};
 use crate::supervisor::update::Staged;
 use crate::video::display;
 use std::{
@@ -197,6 +197,9 @@ pub struct ControlLink<'a> {
     /// The KVM allows the accessibility service.
     accessibility_enabled: bool,
     accessibility_withdrawals: accessibility::Withdrawals,
+    /// The KVM allows the status telemetry service.
+    status_enabled: bool,
+    status_service: status::StatusService,
 }
 
 impl<'a> ControlLink<'a> {
@@ -227,6 +230,8 @@ impl<'a> ControlLink<'a> {
             clipboard_retry: clipboard::Retry::default(),
             accessibility_enabled: settings.accessibility_enabled,
             accessibility_withdrawals: accessibility::Withdrawals::default(),
+            status_enabled: settings.status_enabled,
+            status_service: status::StatusService::default(),
         }
     }
 
@@ -373,6 +378,14 @@ impl<'a> ControlLink<'a> {
         }
     }
 
+    pub fn register_status(&self, worker: &Worker) {
+        if self.status_enabled {
+            worker.register(crate::protocol::Registration::Status(status::capabilities(
+                true,
+            )));
+        }
+    }
+
     /// Serves one record, or keeps it for the streaming loop.
     fn handle(
         &mut self,
@@ -396,6 +409,20 @@ impl<'a> ControlLink<'a> {
                     .until_withdrawn(move |tree| replier.reply(ServiceReply::Accessibility(tree)));
                 let picked = self.capture_display.clone();
                 accessibility::get(request, picked, self.accessibility_enabled, reply);
+            }
+            ControlRecord::StatusGet(request) => {
+                let replier = worker.replier();
+                self.status_service
+                    .get(request, self.status_enabled, move |snap| {
+                        replier.reply(ServiceReply::Status(snap))
+                    });
+            }
+            ControlRecord::StatusConfig(config) => {
+                let replier = worker.replier();
+                self.status_service
+                    .configure(config, self.status_enabled, move |snap| {
+                        replier.reply(ServiceReply::Status(snap))
+                    });
             }
             // Capture can take longer to stop than the KVM waits for it.
             // A fresh stream starts with a keyframe and the latest settings.
@@ -436,6 +463,18 @@ impl<'a> ControlLink<'a> {
                 });
             }
             self.register_accessibility(worker);
+        }
+        if self.status_enabled != settings.status_enabled {
+            self.status_enabled = settings.status_enabled;
+            if !self.status_enabled {
+                self.status_service.withdraw(|| {
+                    worker.register(crate::protocol::Registration::Status(status::capabilities(
+                        false,
+                    )));
+                });
+            } else {
+                self.register_status(worker);
+            }
         }
         self.capture_display = capture_display(&settings);
     }

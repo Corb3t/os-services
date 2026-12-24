@@ -6,5 +6,6 @@ pub mod accessibility;
 pub mod clipboard;
 mod credit;
 pub mod file_transfer;
+pub mod status;
 pub mod terminal;
 pub mod update;

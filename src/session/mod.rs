@@ -206,6 +206,7 @@ fn register_services(worker: &Worker, link: &mut ControlLink, installation: Opti
         worker.register(Registration::Update(installation.package()));
     }
     link.register_accessibility(worker);
+    link.register_status(worker);
 }
 
 /// Stops capture and withdraws video after a video failure, keeping the

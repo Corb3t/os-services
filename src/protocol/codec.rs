@@ -107,7 +107,16 @@ pub fn registration(registration: &Registration) -> io::Result<Message> {
             ACCESSIBILITY_CAPABILITIES,
             u32::from(*tree).to_le_bytes().to_vec(),
         ),
+        Registration::Status(capabilities) => status_capabilities(capabilities),
     })
+}
+
+fn status_capabilities(capabilities: &StatusCapabilities) -> Message {
+    Message::new(
+        STATUS_SERVICE,
+        STATUS_CAPABILITIES,
+        u32::from(capabilities.snapshot).to_le_bytes().to_vec(),
+    )
 }
 
 fn video_capabilities(capabilities: &VideoCapabilities) -> io::Result<Message> {
@@ -201,6 +210,187 @@ pub fn service_reply(reply: &ServiceReply) -> io::Result<Message> {
         ServiceReply::Update(reply) => Ok(update_reply(reply)),
         ServiceReply::Accessibility(tree) => accessibility_tree(tree),
         ServiceReply::VideoImage(image) => video_image(image),
+        ServiceReply::Status(snapshot) => status_snapshot(snapshot),
+    }
+}
+
+fn status_snapshot(snapshot: &StatusSnapshot) -> io::Result<Message> {
+    let json = if snapshot.status == StatusCode::Ok {
+        serde_json::to_vec(&status_snapshot_json(snapshot))
+            .map_err(|err| invalid(err.to_string()))?
+    } else {
+        Vec::new()
+    };
+    if json.len() > STATUS_MAX_JSON {
+        return Err(invalid("status.snapshot JSON exceeds 4096 bytes"));
+    }
+    let mut payload = Vec::with_capacity(8 + json.len());
+    payload.extend_from_slice(&snapshot.request_id.to_le_bytes());
+    payload.extend_from_slice(&[snapshot.status as u8, 0, 0, 0]);
+    payload.extend_from_slice(&json);
+    Ok(Message::new(STATUS_SERVICE, STATUS_SNAPSHOT, payload))
+}
+
+fn status_snapshot_json(snapshot: &StatusSnapshot) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("sampleAgeMs".into(), snapshot.sample_age_ms.into());
+    if snapshot.sample_window_ms > 0 {
+        map.insert("sampleWindowMs".into(), snapshot.sample_window_ms.into());
+    }
+    for record in &snapshot.records {
+        insert_status_record(record, &mut map);
+    }
+    serde_json::Value::Object(map)
+}
+
+fn insert_status_record(
+    record: &StatusRecord,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    match record {
+        StatusRecord::System(s) => insert_status_system(s, map),
+        StatusRecord::Compute(c) => insert_status_compute(c, map),
+        StatusRecord::Storage(entries) => insert_status_storage(entries, map),
+        StatusRecord::Network(entries) => insert_status_network(entries, map),
+        StatusRecord::Power(p) => insert_status_power(p, map),
+        StatusRecord::Thermal(t) => insert_status_thermal(t, map),
+        StatusRecord::TopProcs(entries) => insert_status_procs(entries, map),
+    }
+}
+
+fn insert_status_system(s: &StatusSystem, map: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(h) = &s.hostname {
+        map.insert("hostname".into(), h.clone().into());
+    }
+    if let Some(os) = &s.os_version {
+        map.insert("os".into(), os.clone().into());
+    }
+    map.insert("arch".into(), std::env::consts::ARCH.into());
+    if let Some(up) = s.uptime_sec {
+        map.insert("uptimeSec".into(), up.into());
+    }
+    if let Some(locked) = s.session_locked {
+        map.insert("sessionLocked".into(), locked.into());
+    }
+    if let Some(sensitive) = s.sensitive_context {
+        map.insert("sensitiveContext".into(), sensitive.into());
+    }
+}
+
+fn insert_status_compute(c: &StatusCompute, map: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(cpu) = c.cpu_x10 {
+        map.insert("cpuPct".into(), (f64::from(cpu) / 10.0).into());
+    }
+    if let Some(load) = c.load1m_x100 {
+        map.insert("load1m".into(), (f64::from(load) / 100.0).into());
+    }
+    if let Some((used, total)) = c.mem_bytes {
+        map.insert("memUsedBytes".into(), used.into());
+        map.insert("memTotalBytes".into(), total.into());
+    }
+    if let Some(pressure) = c.mem_pressure {
+        map.insert("memPressure".into(), pressure.into());
+    }
+    if let Some(gpu) = c.gpu_x10 {
+        map.insert("gpuPct".into(), (f64::from(gpu) / 10.0).into());
+    }
+}
+
+fn insert_status_storage(
+    entries: &[StatusStorageEntry],
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let list: Vec<serde_json::Value> = entries
+        .iter()
+        .take(4)
+        .map(|e| {
+            serde_json::json!({
+                "mount": e.mount,
+                "usedBytes": e.used_bytes,
+                "totalBytes": e.total_bytes,
+            })
+        })
+        .collect();
+    if !list.is_empty() {
+        map.insert("storage".into(), list.into());
+    }
+}
+
+fn insert_status_network(
+    entries: &[StatusNetworkEntry],
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(first) = entries.first() {
+        if let Some((rx, tx)) = first.rates_bps {
+            map.insert("rxBps".into(), rx.into());
+            map.insert("txBps".into(), tx.into());
+        }
+    }
+    let list: Vec<serde_json::Value> = entries
+        .iter()
+        .take(3)
+        .map(|e| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ifaceType".into(), e.iface_type.into());
+            obj.insert("up".into(), e.link_up.into());
+            obj.insert("defaultRoute".into(), e.default_route.into());
+            if let Some(ip) = &e.ip {
+                obj.insert("ip".into(), ip.clone().into());
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+    if !list.is_empty() {
+        map.insert("network".into(), list.into());
+    }
+}
+
+fn insert_status_power(p: &StatusPower, map: &mut serde_json::Map<String, serde_json::Value>) {
+    let mut obj = serde_json::Map::new();
+    if let Some(ac) = p.on_ac {
+        obj.insert("onAc".into(), ac.into());
+    }
+    if let Some(ch) = p.charging {
+        obj.insert("charging".into(), ch.into());
+    }
+    if let Some(pct) = p.battery_pct {
+        obj.insert("batteryPct".into(), pct.into());
+    }
+    if !obj.is_empty() {
+        map.insert("power".into(), serde_json::Value::Object(obj));
+    }
+}
+
+fn insert_status_thermal(t: &StatusThermal, map: &mut serde_json::Map<String, serde_json::Value>) {
+    let mut obj = serde_json::Map::new();
+    if let Some(state) = t.thermal_state {
+        obj.insert("state".into(), state.into());
+    }
+    if let Some(temp) = t.cpu_temp_c_x10 {
+        obj.insert("cpuTempC".into(), (f64::from(temp) / 10.0).into());
+    }
+    if !obj.is_empty() {
+        map.insert("thermal".into(), serde_json::Value::Object(obj));
+    }
+}
+
+fn insert_status_procs(
+    entries: &[StatusProcEntry],
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    let list: Vec<serde_json::Value> = entries
+        .iter()
+        .take(3)
+        .map(|e| {
+            serde_json::json!({
+                "name": e.name,
+                "cpuPct": f64::from(e.cpu_x10) / 10.0,
+                "memBytes": e.mem_bytes,
+            })
+        })
+        .collect();
+    if !list.is_empty() {
+        map.insert("topProcs".into(), list.into());
     }
 }
 
@@ -434,6 +624,8 @@ pub fn decode(message: &Message) -> io::Result<Option<ControlRecord>> {
         (ACCESSIBILITY_SERVICE, ACCESSIBILITY_GET) => {
             ControlRecord::AccessibilityGet(accessibility_get(payload)?)
         }
+        (STATUS_SERVICE, STATUS_GET) => ControlRecord::StatusGet(status_get(payload)?),
+        (STATUS_SERVICE, STATUS_CONFIG) => ControlRecord::StatusConfig(status_config(payload)?),
         _ => return Ok(None),
     };
     Ok(Some(record))
@@ -533,6 +725,38 @@ fn accessibility_get(payload: &[u8]) -> io::Result<AccessibilityRequest> {
         area: area(&mut fields, Some(picture))?,
         max_elements,
         time_limit_ms,
+    })
+}
+
+fn status_get(payload: &[u8]) -> io::Result<StatusRequest> {
+    if payload.len() != 8 {
+        return Err(invalid("invalid status.get payload length"));
+    }
+    let mut fields = Fields::new(payload);
+    let request_id = fields.u32()?;
+    let group_mask = fields.u32()?;
+    if request_id == 0 {
+        return Err(invalid("invalid status.get request_id"));
+    }
+    Ok(StatusRequest {
+        request_id,
+        group_mask,
+    })
+}
+
+fn status_config(payload: &[u8]) -> io::Result<StatusConfig> {
+    if payload.len() != 8 {
+        return Err(invalid("invalid status.config payload length"));
+    }
+    let mut fields = Fields::new(payload);
+    let interval_sec = fields.u32()?;
+    let group_mask = fields.u32()?;
+    if interval_sec > STATUS_MAX_INTERVAL_SEC {
+        return Err(invalid("invalid status.config interval"));
+    }
+    Ok(StatusConfig {
+        interval_sec,
+        group_mask,
     })
 }
 
@@ -1681,5 +1905,84 @@ mod tests {
         status[4] = 1;
         status[8..].fill(0);
         assert!(reset_status(&status).is_err());
+    }
+
+    #[test]
+    fn encodes_status_capabilities() {
+        let caps =
+            registration(&Registration::Status(StatusCapabilities { snapshot: true })).unwrap();
+        assert_eq!(
+            (caps.service, caps.kind),
+            (STATUS_SERVICE, STATUS_CAPABILITIES)
+        );
+        assert_eq!(caps.payload, 1_u32.to_le_bytes());
+    }
+
+    #[test]
+    fn encodes_status_snapshot() {
+        let snap = service_reply(&ServiceReply::Status(StatusSnapshot {
+            request_id: 12,
+            status: StatusCode::Ok,
+            partial: false,
+            sample_window_ms: 250,
+            sample_age_ms: 5,
+            records: vec![
+                StatusRecord::System(StatusSystem {
+                    uptime_sec: Some(3600),
+                    session_locked: Some(false),
+                    sensitive_context: Some(true),
+                    hostname: Some("mac-mini".into()),
+                    os_version: Some("macOS 15.3".into()),
+                }),
+                StatusRecord::Compute(StatusCompute {
+                    cpu_x10: Some(234),
+                    load1m_x100: Some(142),
+                    mem_bytes: Some((4096, 16384)),
+                    mem_pressure: Some(1),
+                    gpu_x10: None,
+                }),
+            ],
+        }))
+        .unwrap();
+        assert_eq!((snap.service, snap.kind), (STATUS_SERVICE, STATUS_SNAPSHOT));
+        assert_eq!(
+            u32::from_le_bytes(snap.payload[0..4].try_into().unwrap()),
+            12
+        );
+        assert_eq!(&snap.payload[4..8], &[0, 0, 0, 0]);
+        let parsed: serde_json::Value = serde_json::from_slice(&snap.payload[8..]).unwrap();
+        assert_eq!(parsed["cpuPct"], 23.4);
+        assert_eq!(parsed["memUsedBytes"], 4096);
+        assert_eq!(parsed["sensitiveContext"], true);
+        assert!(parsed.get("gpuPct").is_none());
+    }
+
+    #[test]
+    fn decodes_status_get_and_config_and_rejects_invalid() {
+        let mut get_bytes = [0_u8; 8];
+        get_bytes[0..4].copy_from_slice(&42_u32.to_le_bytes());
+        get_bytes[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        assert_eq!(
+            record(STATUS_SERVICE, STATUS_GET, &get_bytes).unwrap(),
+            Some(ControlRecord::StatusGet(StatusRequest {
+                request_id: 42,
+                group_mask: 3,
+            }))
+        );
+        get_bytes[0..4].fill(0);
+        assert!(record(STATUS_SERVICE, STATUS_GET, &get_bytes).is_err());
+
+        let mut cfg_bytes = [0_u8; 8];
+        cfg_bytes[0..4].copy_from_slice(&10_u32.to_le_bytes());
+        cfg_bytes[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        assert_eq!(
+            record(STATUS_SERVICE, STATUS_CONFIG, &cfg_bytes).unwrap(),
+            Some(ControlRecord::StatusConfig(StatusConfig {
+                interval_sec: 10,
+                group_mask: 1,
+            }))
+        );
+        cfg_bytes[0..4].copy_from_slice(&61_u32.to_le_bytes());
+        assert!(record(STATUS_SERVICE, STATUS_CONFIG, &cfg_bytes).is_err());
     }
 }
