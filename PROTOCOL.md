@@ -109,6 +109,7 @@ Every message starts with an 8-byte envelope:
 | 4 | File |
 | 5 | Update |
 | 6 | Accessibility |
+| 7 | Status |
 
 A `video.frame` payload is at most 8 MiB (8,388,608 bytes). All other payloads are at most 64 KiB (65,536 bytes).
 
@@ -188,6 +189,7 @@ The KVM owns the session policy, and the sender has none of its own. The KVM sen
 | `clipboard_primary` | boolean | Optional. False if it is not present. It does not change during a session. If it is true, the KVM accepts bit 2 of `flags` in `clipboard.capabilities` (see [Clipboard service](#clipboard-service)). |
 | `accessibility_enabled` | boolean | Optional. False if it is not present. The accessibility service is allowed (see [Accessibility service](#accessibility-service)). |
 | `video_snapshot` | boolean | Optional. False if it is not present. It does not change during a session. If it is true, the KVM accepts bit 3 of `codec_flags` in `video.capabilities` (see [`video.snapshot` and `video.image`](#videosnapshot-and-videoimage)). |
+| `status_enabled` | boolean | Optional. False if it is not present. The status service is allowed (see [Status service](#status-service)). |
 
 `terminal_enabled`, `files_enabled` and `capture_display` are required. The sender ignores unknown members, and applies each change immediately:
 
@@ -230,7 +232,7 @@ Every service except the session service is off until the sender registers it wi
 - A capabilities message with all flags zero withdraws the service. For video, all 16 bytes are zero. Before it withdraws a service, the sender ends the activity of that service.
 - A service that does not register is not available during the session.
 
-The KVM answers `video.capabilities` with `video.config`, and `clipboard.capabilities` with `clipboard.config`. The terminal, file, update and accessibility services get no answer. If `video.config` does not arrive in 15 seconds, the sender ends the session.
+The KVM answers `video.capabilities` with `video.config`, and `clipboard.capabilities` with `clipboard.config`. The terminal, file, update, accessibility and status services get no required answer. If `video.config` does not arrive in 15 seconds, the sender ends the session.
 
 ## Video service
 
@@ -753,6 +755,174 @@ Texts follow the fixed bytes. Each text has its length in bytes before it:
 - When the sender withdraws the service, an open request ends. The sender sends no more `accessibility.tree` for it, also after a message with the more bit, and the KVM stops waiting.
 - The sender never sends an `accessibility.tree` without a request, and keeps no copy of what it read.
 
+## Status service
+
+The status service gives the KVM read-only health telemetry and session state of the target. It runs without elevated privileges and never exposes command-line arguments, environment variables, window titles or file listings.
+
+| Kind | Message | Direction | Payload |
+|---:|---|---|---|
+| 1 | `status.capabilities` | Sender to KVM | See below. |
+| 2 | `status.get` | KVM to sender | See below. |
+| 3 | `status.config` | KVM to sender | See below. |
+| 4 | `status.snapshot` | Sender to KVM | See below. |
+
+### `status.capabilities`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 4 | `groups` | Bitmask of supported metric groups. Zero withdraws the service. |
+| 4 | 1 | `os` | Target OS: 0 Unknown, 1 Windows, 2 macOS, 3 Linux. |
+| 5 | 1 | `arch` | Target architecture: 0 Unknown, 1 x86_64, 2 arm64, 3 arm32, 4 riscv64. |
+| 6 | 2 | `min_interval_ms` | Shortest push interval the sender accepts in `status.config`, in milliseconds. Zero when push is unsupported. |
+| 8 | 4 | `flags` | Bit 0: push (`status.config` with non-zero `interval_ms`). Other bits zero. |
+
+Metric group bits (`groups`):
+
+| Bit | Group ID | Name | Contents |
+|---:|---:|---|---|
+| 0 | 0 | `SYSTEM` | Hostname, OS version, uptime, lock and sensitive-context flags. |
+| 1 | 1 | `COMPUTE` | CPU %, 1-minute load average, memory used/total, memory pressure, optional GPU %. |
+| 2 | 2 | `STORAGE` | Up to 4 mounted volumes (used/total bytes and mount path). |
+| 3 | 3 | `NETWORK` | Up to 3 active non-loopback interfaces (type, link/default-route flags, rx/tx bps, IP). |
+| 4 | 4 | `POWER` | AC/charging state and battery percentage. |
+| 5 | 5 | `THERMAL` | OS thermal state and optional CPU temperature. |
+| 6 | 6 | `TOP_PROCS` | Up to 3 top processes by CPU or memory (basename, CPU %, memory bytes). |
+
+Bits 7 to 31 are zero.
+
+### `status.get`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 4 | `request_id` | Non-zero ID of the request. |
+| 4 | 4 | `groups` | Bitmask of requested metric groups. Zero requests all advertised groups except `TOP_PROCS`. |
+| 8 | 2 | `time_limit_ms` | Longest time for the read, in milliseconds. Zero selects the sender default (1,000 ms). |
+| 10 | 2 | `reserved` | Zero. |
+
+### `status.config`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 4 | `interval_ms` | Push interval in milliseconds. Zero disables push (pull-only, the default). When non-zero, must be at least `min_interval_ms` and at most 60,000. |
+| 4 | 4 | `groups` | Bitmask of metric groups to include in pushed snapshots. Ignored when `interval_ms` is zero. |
+| 8 | 4 | `reserved` | Zero. |
+
+### `status.snapshot`
+
+A `status.snapshot` payload is at most 4,096 bytes.
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 4 | `request_id` | ID of the `status.get`, or 0 for a pushed snapshot. |
+| 4 | 1 | `status` | See below. |
+| 5 | 1 | `flags` | Bit 0: `partial` (at least one requested group was omitted or timed out). Other bits zero. |
+| 6 | 2 | `sample_window_ms` | Averaging window in milliseconds for rate fields (`cpu_x10`, `rx_bps`, `tx_bps`). Zero when no rate window was available. |
+| 8 | 4 | `present_groups` | Bitmask of group records present in `records`. Zero unless `status` is OK. |
+| 12 | 4 | `sample_age_ms` | Age of the reading in milliseconds (0 for a fresh read). |
+| 16 | rest | `records` | Group records in ascending `group_id` order. Empty unless `status` is OK. |
+
+| Value | Status | Meaning |
+|---:|---|---|
+| 0 | OK | The snapshot succeeded. |
+| 1 | Unsupported | `status_enabled` is false, or none of the requested groups are supported. |
+| 2 | Busy | The sender has not completed an earlier `status.get`. |
+| 3 | Denied | The OS denied access to the requested telemetry. |
+| 4 | Failed | The read failed or exceeded `time_limit_ms`. |
+
+Each record in `records` starts with a 4-byte header:
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 1 | `group_id` | Group ID (0 to 6). |
+| 1 | 1 | `reserved` | Zero. |
+| 2 | 2 | `length` | Length of `body` in bytes. |
+| 4 | `length` | `body` | Group payload. |
+
+Within each group body, every optional field is guarded by a `present_mask` bit. When a bit is clear, the corresponding field is zero (or empty string) and has no value. Strings are UTF-8 preceded by a 1-byte length and cut at a character boundary if longer than their maximum.
+
+#### Group 0: `SYSTEM`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 2 | `present_mask` | Bit 0: `uptime_sec`. Bit 1: `session_locked`. Bit 2: `sensitive_context`. Bit 3: `hostname`. Bit 4: `os_version`. Other bits zero. |
+| 2 | 2 | `session_flags` | Bit 0: `session_locked` (lock screen or login window active). Bit 1: `sensitive_context` (lock screen, OS secure input, UAC/sudo prompt or foreground password manager). Other bits zero. |
+| 4 | 8 | `uptime_sec` | Seconds since boot. |
+| 12 | 1 + n | `hostname` | Length u8 (max 64) followed by UTF-8 bytes. |
+| - | 1 + n | `os_version` | Length u8 (max 64) followed by UTF-8 bytes (for example `macOS 15.3`, `Windows 11 24H2`, `Ubuntu 24.04`). |
+
+#### Group 1: `COMPUTE`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 2 | `present_mask` | Bit 0: `cpu_x10`. Bit 1: `load1m_x100`. Bit 2: `mem_used_bytes` and `mem_total_bytes`. Bit 3: `mem_pressure`. Bit 4: `gpu_x10`. Other bits zero. |
+| 2 | 1 | `mem_pressure` | 0 Unknown, 1 Normal, 2 Warning, 3 Critical. |
+| 3 | 1 | `reserved` | Zero. |
+| 4 | 2 | `cpu_x10` | Total CPU utilization in tenths of a percent (0 to 1,000). |
+| 6 | 2 | `gpu_x10` | Primary GPU utilization in tenths of a percent (0 to 1,000). |
+| 8 | 4 | `load1m_x100` | 1-minute load average in hundredths (Unix only). |
+| 12 | 8 | `mem_used_bytes` | Used physical memory in bytes. |
+| 20 | 8 | `mem_total_bytes` | Total physical memory in bytes. |
+
+#### Group 2: `STORAGE`
+
+Starts with `count` u8 (0 to 4) and 3 reserved zero bytes, followed by `count` entries:
+
+| Field | Size | Description |
+|---|---:|---|
+| `used_bytes` | 8 | Used space in bytes. |
+| `total_bytes` | 8 | Total volume capacity in bytes. |
+| `mount` | 1 + n | Length u8 (max 64) followed by UTF-8 mount point or drive root (for example `/`, `C:\`). |
+
+#### Group 3: `NETWORK`
+
+Starts with `count` u8 (0 to 3, ordered with the default-route interface first) and 3 reserved zero bytes, followed by `count` entries:
+
+| Field | Size | Description |
+|---|---:|---|
+| `present_mask` | 1 | Bit 0: `rx_bps` and `tx_bps`. Bit 1: `ip`. Other bits zero. |
+| `iface_type` | 1 | 0 Unknown, 1 Ethernet, 2 Wi-Fi, 3 Cellular, 4 Tunnel/VPN. |
+| `link_flags` | 1 | Bit 0: link up. Bit 1: default route. Other bits zero. |
+| `reserved` | 1 | Zero. |
+| `rx_bps` | 8 | Receive rate in bytes per second over `sample_window_ms`. |
+| `tx_bps` | 8 | Transmit rate in bytes per second over `sample_window_ms`. |
+| `ip` | 1 + n | Length u8 (max 45) followed by UTF-8 IPv4 or IPv6 address text. |
+
+#### Group 4: `POWER`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 1 | `present_mask` | Bit 0: `on_ac`. Bit 1: `battery_pct`. Bit 2: `charging`. Other bits zero. |
+| 1 | 1 | `power_flags` | Bit 0: `on_ac`. Bit 1: `charging`. Other bits zero. |
+| 2 | 1 | `battery_pct` | Battery charge percentage (0 to 100). |
+| 3 | 1 | `reserved` | Zero. |
+
+#### Group 5: `THERMAL`
+
+| Offset | Size | Field | Description |
+|---:|---:|---|---|
+| 0 | 1 | `present_mask` | Bit 0: `thermal_state`. Bit 1: `cpu_temp_c_x10`. Other bits zero. |
+| 1 | 1 | `thermal_state` | 0 Unknown, 1 Nominal, 2 Fair, 3 Serious, 4 Critical. |
+| 2 | 2 | `cpu_temp_c_x10` | Signed CPU temperature in tenths of a degree Celsius. |
+
+#### Group 6: `TOP_PROCS`
+
+Starts with `count` u8 (0 to 3) and 3 reserved zero bytes, followed by `count` entries:
+
+| Field | Size | Description |
+|---|---:|---|
+| `cpu_x10` | 2 | Normalized share of total system CPU in tenths of a percent (0 to 1,000). |
+| `reserved` | 2 | Zero. |
+| `mem_bytes` | 8 | Resident memory in bytes. |
+| `name` | 1 + n | Length u8 (max 64) followed by UTF-8 process basename only (never command-line arguments). |
+
+### Rules
+
+- The sender registers the service only while `status_enabled` is true in `session.config`. A KVM that omits `status_enabled` receives no `status.capabilities` and sends no status messages.
+- Push is off by default (`interval_ms = 0`). The sender sends no unsolicited `status.snapshot` until the KVM sends `status.config` with a non-zero `interval_ms`. The KVM sets `interval_ms` back to 0 when no local display, browser, or bridge subscribes.
+- The sender serves one `status.get` at a time and answers a concurrent `status.get` with Busy. The KVM may stop waiting after `time_limit_ms` and ignore a late answer.
+- Rate fields (`cpu_x10`, `rx_bps`, `tx_bps`) require two counter readings. In pull-only mode on a cold read, the sender may either take a brief delta sample (within `time_limit_ms`, reporting `sample_window_ms`) or leave the rate bits clear in `present_mask` with `sample_window_ms = 0`.
+- When the sender withdraws the service, it stops any active push timer and sends no further `status.snapshot` messages for an open `status.get`. The KVM stops waiting.
+
 ## Message flows
 
 In these flows, `→ KVM` is a message from the sender, and `→ sender` is a message from the KVM.
@@ -797,4 +967,14 @@ A picture of the screen with its controls, while the sender sends the video:
 → KVM     video.image        { request_id=7, status=0, more=0 }
 → sender  accessibility.get  { request_id=8, picture 1280x720, max_elements=500 }
 → KVM     accessibility.tree { request_id=8, status=0, more=0 }
+```
+
+Pull-only status check (for example from MCP):
+
+```text
+→ sender  session.config        { status_enabled=true }
+→ KVM     status.capabilities   { groups=SYSTEM|COMPUTE|STORAGE|NETWORK|POWER|THERMAL, flags=push }
+...
+→ sender  status.get            { request_id=12, groups=0, time_limit_ms=1000 }
+→ KVM     status.snapshot       { request_id=12, status=0, sample_window_ms=250, present_groups=... }
 ```
