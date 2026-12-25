@@ -9,6 +9,7 @@
 #include <net/if.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mount.h>
 
 void macos_status_session(int *locked_out, int *sensitive_out) {
     *locked_out = -1;
@@ -138,4 +139,55 @@ int macos_status_net_counters(const char *ifname, uint64_t *rx_bytes, uint64_t *
     }
     freeifaddrs(head);
     return found;
+}
+
+int macos_status_local_volumes(char mounts_out[][256], uint64_t *used_out, uint64_t *total_out,
+                               int max_entries) {
+    if (mounts_out == NULL || used_out == NULL || total_out == NULL || max_entries <= 0) {
+        return 0;
+    }
+    struct statfs *mnts = NULL;
+    int total_mnts = getmntinfo(&mnts, MNT_NOWAIT);
+    if (total_mnts <= 0 || mnts == NULL) {
+        return 0;
+    }
+    int32_t seen_a[8];
+    int32_t seen_b[8];
+    int cap = max_entries < 8 ? max_entries : 8;
+    int count = 0;
+    for (int pass = 0; pass < 2 && count < cap; pass++) {
+        for (int i = 0; i < total_mnts && count < cap; i++) {
+            const struct statfs *st = &mnts[i];
+            int is_root = strcmp(st->f_mntonname, "/") == 0;
+            if ((pass == 0 && !is_root) || (pass == 1 && is_root)) {
+                continue;
+            }
+            if ((st->f_flags & MNT_LOCAL) == 0 || st->f_blocks == 0) {
+                continue;
+            }
+            if (!is_root && (st->f_flags & MNT_DONTBROWSE) != 0) {
+                continue;
+            }
+            int dup = 0;
+            for (int j = 0; j < count; j++) {
+                if (seen_a[j] == st->f_fsid.val[0] && seen_b[j] == st->f_fsid.val[1]) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            uint64_t total = (uint64_t)st->f_blocks * (uint64_t)st->f_bsize;
+            uint64_t avail = (uint64_t)st->f_bavail * (uint64_t)st->f_bsize;
+            seen_a[count] = st->f_fsid.val[0];
+            seen_b[count] = st->f_fsid.val[1];
+            strncpy(mounts_out[count], st->f_mntonname, 255);
+            mounts_out[count][255] = '\0';
+            used_out[count] = total > avail ? (total - avail) : 0;
+            total_out[count] = total;
+            count++;
+        }
+    }
+    return count;
 }

@@ -1,5 +1,7 @@
 //! Platform-specific unprivileged sensors for Service 7 (`status`).
 
+#[cfg(target_os = "macos")]
+use crate::protocol::StatusStorageEntry;
 use crate::protocol::{StatusPower, StatusThermal};
 
 #[cfg(target_os = "macos")]
@@ -13,6 +15,42 @@ extern "C" {
         rx_bytes: *mut u64,
         tx_bytes: *mut u64,
     ) -> i32;
+    fn macos_status_local_volumes(
+        mounts_out: *mut [libc::c_char; 256],
+        used_out: *mut u64,
+        total_out: *mut u64,
+        max_entries: i32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_storage() -> Vec<StatusStorageEntry> {
+    let mut mounts = [[0_i8; 256]; 4];
+    let mut used = [0_u64; 4];
+    let mut total = [0_u64; 4];
+    let n = unsafe {
+        macos_status_local_volumes(
+            mounts.as_mut_ptr(),
+            used.as_mut_ptr(),
+            total.as_mut_ptr(),
+            4,
+        )
+    };
+    let mut out = Vec::new();
+    for i in 0..usize::try_from(n).unwrap_or(0).min(4) {
+        let end = mounts[i].iter().position(|&b| b == 0).unwrap_or(256);
+        let bytes: Vec<u8> = mounts[i][..end].iter().map(|&b| b as u8).collect();
+        if let Ok(mount) = String::from_utf8(bytes) {
+            if !mount.is_empty() && total[i] > 0 {
+                out.push(StatusStorageEntry {
+                    used_bytes: used[i],
+                    total_bytes: total[i],
+                    mount,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
@@ -23,7 +61,44 @@ pub fn session_flags() -> (Option<bool>, Option<bool>) {
     (to_opt(locked), to_opt(sensitive))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn session_flags() -> (Option<bool>, Option<bool>) {
+    let uid = unsafe { libc::geteuid() };
+    if let Ok(entries) = std::fs::read_dir("/run/systemd/sessions") {
+        for entry in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                if let Some(locked) = super::parse::parse_systemd_session_locked(&text, uid) {
+                    return (Some(locked), None);
+                }
+            }
+        }
+    }
+    let locked = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .and_then(|id| {
+            let out = std::process::Command::new("loginctl")
+                .args(["show-session", &id, "-p", "LockedHint", "--value"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            match String::from_utf8_lossy(&out.stdout).trim() {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            }
+        });
+    (locked, None)
+}
+
+#[cfg(windows)]
+pub fn session_flags() -> (Option<bool>, Option<bool>) {
+    super::windows::session_flags()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn session_flags() -> (Option<bool>, Option<bool>) {
     (None, None)
 }
@@ -53,7 +128,18 @@ pub fn mem_pressure() -> Option<u8> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn mem_pressure() -> Option<u8> {
+    let text = std::fs::read_to_string("/proc/pressure/memory").ok()?;
+    super::parse::parse_linux_psi_pressure(&text)
+}
+
+#[cfg(windows)]
+pub fn mem_pressure() -> Option<u8> {
+    super::windows::mem_pressure()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn mem_pressure() -> Option<u8> {
     None
 }
@@ -98,7 +184,12 @@ pub fn power() -> StatusPower {
     out
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub fn power() -> StatusPower {
+    super::windows::power()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn power() -> StatusPower {
     StatusPower::default()
 }
@@ -114,14 +205,13 @@ pub fn thermal() -> StatusThermal {
 
 #[cfg(target_os = "linux")]
 pub fn thermal() -> StatusThermal {
-    let millideg = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
+    let Some(millideg) = std::fs::read_to_string("/sys/class/thermal/thermal_zone0/temp")
         .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok());
-    let temp_x10 = millideg.and_then(|m| i16::try_from(m / 100).ok());
-    StatusThermal {
-        thermal_state: None,
-        cpu_temp_c_x10: temp_x10,
-    }
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    else {
+        return StatusThermal::default();
+    };
+    super::parse::linux_thermal_from_millideg(millideg)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -186,7 +276,12 @@ pub fn iface_bytes(ifname: &str) -> Option<(u64, u64)> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub fn iface_bytes(ifname: &str) -> Option<(u64, u64)> {
+    super::windows::iface_bytes(ifname)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn iface_bytes(_ifname: &str) -> Option<(u64, u64)> {
     None
 }

@@ -34,6 +34,8 @@ pub struct CollectorState {
 pub fn supported_groups() -> u32 {
     if cfg!(any(target_os = "macos", target_os = "linux")) {
         STATUS_GROUPS_DEFAULT | STATUS_GROUP_TOP_PROCS
+    } else if cfg!(windows) {
+        (STATUS_GROUPS_DEFAULT & !STATUS_GROUP_THERMAL) | STATUS_GROUP_TOP_PROCS
     } else {
         STATUS_GROUP_SYSTEM
     }
@@ -206,13 +208,23 @@ fn compute_cpu_delta(prev: CpuSample, cur: CpuSample, elapsed: Duration) -> Opti
     Some((pct_x10, win))
 }
 
+fn counter_delta(prev: u64, cur: u64) -> u64 {
+    if cur >= prev {
+        cur - prev
+    } else if prev <= u64::from(u32::MAX) {
+        (u64::from(u32::MAX) + 1 + cur).saturating_sub(prev)
+    } else {
+        0
+    }
+}
+
 fn compute_net_delta(prev: &NetSample, cur: &NetSample) -> Option<(u64, u64, u16)> {
     let ms = cur.at.saturating_duration_since(prev.at).as_millis() as u64;
     if ms == 0 {
         return None;
     }
-    let rx_bps = cur.rx.saturating_sub(prev.rx).saturating_mul(1000) / ms;
-    let tx_bps = cur.tx.saturating_sub(prev.tx).saturating_mul(1000) / ms;
+    let rx_bps = counter_delta(prev.rx, cur.rx).saturating_mul(1000) / ms;
+    let tx_bps = counter_delta(prev.tx, cur.tx).saturating_mul(1000) / ms;
     let win = u16::try_from(ms).unwrap_or(u16::MAX);
     Some((rx_bps, tx_bps, win))
 }
@@ -251,7 +263,12 @@ fn read_os_version() -> Option<String> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn read_os_version() -> Option<String> {
+    super::windows::os_version()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn read_os_version() -> Option<String> {
     Some(std::env::consts::OS.to_owned())
 }
@@ -290,7 +307,12 @@ fn read_uptime_sec() -> Option<u64> {
     (secs >= 0.0).then_some(secs as u64)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn read_uptime_sec() -> Option<u64> {
+    super::windows::uptime_sec()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn read_uptime_sec() -> Option<u64> {
     None
 }
@@ -372,7 +394,12 @@ fn read_cpu_sample() -> Option<CpuSample> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn read_cpu_sample() -> Option<CpuSample> {
+    super::windows::cpu_sample()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn read_cpu_sample() -> Option<CpuSample> {
     None
 }
@@ -469,21 +496,71 @@ fn parse_kib_bytes(rest: &str) -> Option<u64> {
     Some(kib.saturating_mul(1024))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn read_mem_bytes() -> Option<(u64, u64)> {
+    super::windows::mem_bytes()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn read_mem_bytes() -> Option<(u64, u64)> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+fn collect_storage() -> Vec<StatusStorageEntry> {
+    let entries = platform::macos_storage();
+    if !entries.is_empty() {
+        return entries;
+    }
+    statvfs_entry("/").into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
 fn collect_storage() -> Vec<StatusStorageEntry> {
     let mut entries = Vec::new();
-    if let Some(root) = statvfs_entry("/") {
-        entries.push(root);
+    let mut seen_fsids = Vec::new();
+    for path in ["/", "/home", "/var", "/data"] {
+        if entries.len() >= 4 {
+            break;
+        }
+        if let Some((fsid, entry)) = statvfs_entry_with_fsid(path) {
+            if !seen_fsids.contains(&fsid) {
+                seen_fsids.push(fsid);
+                entries.push(entry);
+            }
+        }
     }
     entries
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn statvfs_entry_with_fsid(path: &str) -> Option<(u64, StatusStorageEntry)> {
+    let cpath = std::ffi::CString::new(path).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let block = st.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let total = (st.f_blocks as u64).saturating_mul(block);
+    #[allow(clippy::unnecessary_cast)]
+    let avail = (st.f_bavail as u64).saturating_mul(block);
+    #[allow(clippy::unnecessary_cast)]
+    let fsid = st.f_fsid as u64;
+    (total > 0).then(|| {
+        (
+            fsid,
+            StatusStorageEntry {
+                used_bytes: total.saturating_sub(avail),
+                total_bytes: total,
+                mount: path.to_owned(),
+            },
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn statvfs_entry(path: &str) -> Option<StatusStorageEntry> {
     let cpath = std::ffi::CString::new(path).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -503,7 +580,12 @@ fn statvfs_entry(path: &str) -> Option<StatusStorageEntry> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn collect_storage() -> Vec<StatusStorageEntry> {
+    super::windows::storage()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn collect_storage() -> Vec<StatusStorageEntry> {
     Vec::new()
 }
@@ -575,7 +657,12 @@ fn parse_ifaddr(
     Some((name, entry))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn collect_network_entries() -> (Vec<StatusNetworkEntry>, Option<String>) {
+    super::windows::network_entries()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn collect_network_entries() -> (Vec<StatusNetworkEntry>, Option<String>) {
     (Vec::new(), None)
 }
@@ -608,18 +695,20 @@ fn parse_ps_line(line: &str) -> Option<StatusProcEntry> {
     let cpu: f32 = parts.next()?.parse().ok()?;
     let rss_kib: u64 = parts.next()?.parse().ok()?;
     let comm = parts.next()?;
-    let name = std::path::Path::new(comm)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(comm);
+    let name = super::parse::clean_proc_basename(comm)?;
     Some(StatusProcEntry {
         cpu_x10: (cpu.clamp(0.0, 100.0) * 10.0).round() as u16,
         mem_bytes: rss_kib.saturating_mul(1024),
-        name: name.to_owned(),
+        name,
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn collect_top_procs() -> Vec<StatusProcEntry> {
+    super::windows::top_procs()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn collect_top_procs() -> Vec<StatusProcEntry> {
     Vec::new()
 }

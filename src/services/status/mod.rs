@@ -1,7 +1,10 @@
 //! Service 7 (`status`): read-only host telemetry over USB.
 
 mod collect;
+mod parse;
 mod platform;
+#[cfg(windows)]
+mod windows;
 
 use crate::protocol::{
     StatusCapabilities, StatusCode, StatusConfig, StatusRequest, StatusSnapshot,
