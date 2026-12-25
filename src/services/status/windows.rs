@@ -311,9 +311,11 @@ pub fn session_flags() -> (Option<bool>, Option<bool>) {
         }
     }
     if process_exists("LogonUI.exe") {
-        (Some(true), Some(false))
-    } else {
+        (Some(true), Some(true))
+    } else if process_exists("consent.exe") {
         (Some(false), Some(true))
+    } else {
+        (None, None)
     }
 }
 
@@ -362,26 +364,46 @@ pub fn iface_bytes(ifname: &str) -> Option<(u64, u64)> {
     Some((u64::from(row.dw_in_octets), u64::from(row.dw_out_octets)))
 }
 
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+fn read_ip_addr_table() -> Option<Vec<u32>> {
+    let mut size = 0_u32;
+    let first = unsafe { GetIpAddrTable(ptr::null_mut(), &mut size, 0) };
+    if first != ERROR_INSUFFICIENT_BUFFER || size < 4 {
+        return None;
+    }
+    for _ in 0..3 {
+        let words = (size as usize).div_ceil(size_of::<u32>());
+        let mut buf = vec![0_u32; words];
+        let mut cap = (words * size_of::<u32>()) as u32;
+        let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast::<u8>(), &mut cap, 0) };
+        if rc == 0 {
+            return Some(buf);
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER || cap < 4 {
+            return None;
+        }
+        size = cap;
+    }
+    None
+}
+
 pub fn network_entries() -> (Vec<StatusNetworkEntry>, Option<String>) {
     let mut best_idx = 0_u32;
     let has_best = unsafe { GetBestInterface(0x0101_0101, &mut best_idx) } == 0;
-    let mut size = 0_u32;
-    unsafe { GetIpAddrTable(ptr::null_mut(), &mut size, 0) };
-    if size < 4 {
+    let Some(buf) = read_ip_addr_table() else {
         return (Vec::new(), None);
-    }
-    let mut buf = vec![0_u8; size as usize];
-    if unsafe { GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
-        return (Vec::new(), None);
-    }
-    let count = u32::from_ne_bytes(buf[0..4].try_into().unwrap_or([0; 4])) as usize;
+    };
+    let byte_len = buf.len() * size_of::<u32>();
+    let count = buf[0] as usize;
+    let base = buf.as_ptr().cast::<u8>();
     let mut found: Vec<(u32, StatusNetworkEntry)> = Vec::new();
     for i in 0..count {
         let off = 4 + i * size_of::<MibIpAddrRow>();
-        if off + size_of::<MibIpAddrRow>() > buf.len() {
+        if off + size_of::<MibIpAddrRow>() > byte_len {
             break;
         }
-        let row = unsafe { ptr::read_unaligned(buf.as_ptr().add(off).cast::<MibIpAddrRow>()) };
+        let row = unsafe { ptr::read_unaligned(base.add(off).cast::<MibIpAddrRow>()) };
         if let Some(entry) = build_net_entry(row, has_best.then_some(best_idx)) {
             if !found.iter().any(|(_, e)| e.ip == entry.ip) {
                 found.push((row.dw_index, entry));

@@ -386,7 +386,7 @@ fn read_cpu_sample() -> Option<CpuSample> {
         return None;
     }
     let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-    let total: u64 = nums.iter().sum();
+    let total: u64 = nums.iter().take(8).sum();
     Some(CpuSample {
         active: total.saturating_sub(idle),
         total,
@@ -407,7 +407,11 @@ fn read_cpu_sample() -> Option<CpuSample> {
 #[cfg(target_os = "macos")]
 fn read_mem_bytes() -> Option<(u64, u64)> {
     let total = sysctl_u64("hw.memsize")?;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw_ps <= 0 {
+        return None;
+    }
+    let page_size = raw_ps as u64;
     let (active, wired, compressed) = read_macos_vm_pages()?;
     let used = (active + wired + compressed).saturating_mul(page_size);
     Some((used.min(total), total))
@@ -691,10 +695,12 @@ fn collect_top_procs() -> Vec<StatusProcEntry> {
 
 #[cfg(unix)]
 fn parse_ps_line(line: &str) -> Option<StatusProcEntry> {
-    let mut parts = line.split_whitespace();
-    let cpu: f32 = parts.next()?.parse().ok()?;
-    let rss_kib: u64 = parts.next()?.parse().ok()?;
-    let comm = parts.next()?;
+    let trimmed = line.trim_start();
+    let (cpu_s, rest) = trimmed.split_once(char::is_whitespace)?;
+    let rest = rest.trim_start();
+    let (rss_s, comm) = rest.split_once(char::is_whitespace)?;
+    let cpu: f32 = cpu_s.parse().ok()?;
+    let rss_kib: u64 = rss_s.parse().ok()?;
     let name = super::parse::clean_proc_basename(comm)?;
     Some(StatusProcEntry {
         cpu_x10: (cpu.clamp(0.0, 100.0) * 10.0).round() as u16,

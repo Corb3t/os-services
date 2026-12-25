@@ -215,20 +215,48 @@ pub fn service_reply(reply: &ServiceReply) -> io::Result<Message> {
 }
 
 fn status_snapshot(snapshot: &StatusSnapshot) -> io::Result<Message> {
-    let json = if snapshot.status == StatusCode::Ok {
-        serde_json::to_vec(&status_snapshot_json(snapshot))
-            .map_err(|err| invalid(err.to_string()))?
+    let mut status = snapshot.status;
+    let mut json = if status == StatusCode::Ok {
+        serde_json::to_vec(&status_snapshot_json(snapshot)).unwrap_or_default()
     } else {
         Vec::new()
     };
-    if json.len() > STATUS_MAX_JSON {
-        return Err(invalid("status.snapshot JSON exceeds 4096 bytes"));
+    if status == StatusCode::Ok && json.len() > STATUS_MAX_JSON {
+        let trimmed = trim_status_snapshot(snapshot);
+        json = serde_json::to_vec(&status_snapshot_json(&trimmed)).unwrap_or_default();
+        if json.len() > STATUS_MAX_JSON || json.is_empty() {
+            status = StatusCode::Failed;
+            json.clear();
+        }
     }
     let mut payload = Vec::with_capacity(8 + json.len());
     payload.extend_from_slice(&snapshot.request_id.to_le_bytes());
-    payload.extend_from_slice(&[snapshot.status as u8, 0, 0, 0]);
+    payload.extend_from_slice(&[status as u8, 0, 0, 0]);
     payload.extend_from_slice(&json);
     Ok(Message::new(STATUS_SERVICE, STATUS_SNAPSHOT, payload))
+}
+
+fn trim_status_snapshot(snapshot: &StatusSnapshot) -> StatusSnapshot {
+    let mut records = Vec::new();
+    for record in &snapshot.records {
+        match record {
+            StatusRecord::TopProcs(_) => {}
+            StatusRecord::Storage(vols) => {
+                records.push(StatusRecord::Storage(
+                    vols.iter().take(1).cloned().collect(),
+                ));
+            }
+            other => records.push(other.clone()),
+        }
+    }
+    StatusSnapshot {
+        request_id: snapshot.request_id,
+        status: snapshot.status,
+        partial: true,
+        sample_window_ms: snapshot.sample_window_ms,
+        sample_age_ms: snapshot.sample_age_ms,
+        records,
+    }
 }
 
 fn status_snapshot_json(snapshot: &StatusSnapshot) -> serde_json::Value {
@@ -1984,5 +2012,64 @@ mod tests {
         );
         cfg_bytes[0..4].copy_from_slice(&61_u32.to_le_bytes());
         assert!(record(STATUS_SERVICE, STATUS_CONFIG, &cfg_bytes).is_err());
+    }
+
+    #[test]
+    fn oversized_status_snapshot_trims_instead_of_erroring() {
+        let big_storage: Vec<StatusStorageEntry> = (0..4)
+            .map(|i| StatusStorageEntry {
+                mount: format!("/mnt/vol{i}/{}", "a".repeat(1200)),
+                used_bytes: 1024 * (i as u64 + 1),
+                total_bytes: 4096 * (i as u64 + 1),
+            })
+            .collect();
+        let big_procs = vec![StatusProcEntry {
+            name: "worker".into(),
+            cpu_x10: 125,
+            mem_bytes: 1024 * 1024,
+        }];
+        let trimmed = service_reply(&ServiceReply::Status(StatusSnapshot {
+            request_id: 7,
+            status: StatusCode::Ok,
+            partial: false,
+            sample_window_ms: 250,
+            sample_age_ms: 0,
+            records: vec![
+                StatusRecord::Compute(StatusCompute {
+                    cpu_x10: Some(150),
+                    load1m_x100: None,
+                    mem_bytes: None,
+                    mem_pressure: None,
+                    gpu_x10: None,
+                }),
+                StatusRecord::Storage(big_storage),
+                StatusRecord::TopProcs(big_procs),
+            ],
+        }))
+        .unwrap();
+        assert_eq!(trimmed.payload[4], 0);
+        assert!(trimmed.payload.len() <= 8 + STATUS_MAX_JSON);
+        let parsed: serde_json::Value = serde_json::from_slice(&trimmed.payload[8..]).unwrap();
+        assert_eq!(parsed["cpuPct"], 15.0);
+        assert!(parsed.get("topProcs").is_none());
+        assert_eq!(parsed["storage"].as_array().map(Vec::len), Some(1));
+
+        let untrimmable = service_reply(&ServiceReply::Status(StatusSnapshot {
+            request_id: 8,
+            status: StatusCode::Ok,
+            partial: false,
+            sample_window_ms: 250,
+            sample_age_ms: 0,
+            records: vec![StatusRecord::System(StatusSystem {
+                uptime_sec: None,
+                session_locked: None,
+                sensitive_context: None,
+                hostname: None,
+                os_version: Some("x".repeat(STATUS_MAX_JSON + 64)),
+            })],
+        }))
+        .unwrap();
+        assert_eq!(untrimmable.payload.len(), 8);
+        assert_eq!(untrimmable.payload[4], StatusCode::Failed as u8);
     }
 }

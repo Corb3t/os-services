@@ -64,14 +64,20 @@ pub fn session_flags() -> (Option<bool>, Option<bool>) {
 #[cfg(target_os = "linux")]
 pub fn session_flags() -> (Option<bool>, Option<bool>) {
     let uid = unsafe { libc::geteuid() };
+    let mut any_unlocked = false;
     if let Ok(entries) = std::fs::read_dir("/run/systemd/sessions") {
         for entry in entries.flatten() {
             if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                if let Some(locked) = super::parse::parse_systemd_session_locked(&text, uid) {
-                    return (Some(locked), None);
+                match super::parse::parse_systemd_session_locked(&text, uid) {
+                    Some(true) => return (Some(true), Some(true)),
+                    Some(false) => any_unlocked = true,
+                    None => {}
                 }
             }
         }
+    }
+    if any_unlocked {
+        return (Some(false), None);
     }
     let locked = std::env::var("XDG_SESSION_ID")
         .ok()
@@ -90,7 +96,8 @@ pub fn session_flags() -> (Option<bool>, Option<bool>) {
                 _ => None,
             }
         });
-    (locked, None)
+    let sensitive = (locked == Some(true)).then_some(true);
+    (locked, sensitive)
 }
 
 #[cfg(windows)]
@@ -167,10 +174,15 @@ pub fn power() -> StatusPower {
         match kind.trim() {
             "Mains" => {
                 if let Ok(v) = std::fs::read_to_string(p.join("online")) {
-                    out.on_ac = Some(v.trim() == "1");
+                    let online = v.trim() == "1";
+                    out.on_ac = Some(out.on_ac.unwrap_or(false) || online);
                 }
             }
             "Battery" => {
+                let scope = std::fs::read_to_string(p.join("scope")).unwrap_or_default();
+                if scope.trim().eq_ignore_ascii_case("Device") {
+                    continue;
+                }
                 if let Ok(v) = std::fs::read_to_string(p.join("capacity")) {
                     out.battery_pct = v.trim().parse::<u8>().ok().filter(|&n| n <= 100);
                 }
@@ -234,15 +246,22 @@ pub fn default_iface() -> Option<String> {
 #[cfg(target_os = "linux")]
 pub fn default_iface() -> Option<String> {
     let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    let mut best: Option<(u32, String)> = None;
     for line in text.lines().skip(1) {
-        let mut cols = line.split_whitespace();
-        let iface = cols.next()?;
-        let dest = cols.next()?;
-        if dest == "00000000" {
-            return Some(iface.to_owned());
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 || cols[1] != "00000000" {
+            continue;
+        }
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        if (flags & 0x1) == 0 {
+            continue;
+        }
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, cols[0].to_owned()));
         }
     }
-    None
+    best.map(|(_, iface)| iface)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

@@ -41,7 +41,8 @@ pub fn parse_linux_psi_pressure(text: &str) -> Option<u8> {
 pub fn parse_systemd_session_locked(text: &str, expected_uid: u32) -> Option<bool> {
     let mut uid_ok = false;
     let mut active = false;
-    let mut class_ok = true;
+    let mut class_ok = false;
+    let mut type_ok = true;
     let mut locked_hint: Option<bool> = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -50,6 +51,7 @@ pub fn parse_systemd_session_locked(text: &str, expected_uid: u32) -> Option<boo
         match k.trim() {
             "UID" => uid_ok = v.trim().parse::<u32>().ok() == Some(expected_uid),
             "CLASS" => class_ok = v.trim() == "user",
+            "TYPE" => type_ok = matches!(v.trim(), "x11" | "wayland" | "mir"),
             "ACTIVE" if v.trim() == "1" => active = true,
             "STATE" if v.trim() == "active" => active = true,
             "LOCKED_HINT" => {
@@ -62,7 +64,7 @@ pub fn parse_systemd_session_locked(text: &str, expected_uid: u32) -> Option<boo
             _ => {}
         }
     }
-    (uid_ok && class_ok && active)
+    (uid_ok && class_ok && type_ok && active)
         .then_some(locked_hint)
         .flatten()
 }
@@ -186,13 +188,17 @@ mod tests {
 
     #[test]
     fn systemd_session_parsing() {
-        let locked = "UID=1000\nCLASS=user\nSTATE=active\nLOCKED_HINT=1\n";
+        let locked = "UID=1000\nCLASS=user\nTYPE=wayland\nSTATE=active\nLOCKED_HINT=1\n";
         assert_eq!(parse_systemd_session_locked(locked, 1000), Some(true));
         assert_eq!(parse_systemd_session_locked(locked, 1001), None);
         let unlocked = "UID=1000\nCLASS=user\nACTIVE=1\nLOCKED_HINT=0\n";
         assert_eq!(parse_systemd_session_locked(unlocked, 1000), Some(false));
         let greeter = "UID=1000\nCLASS=greeter\nACTIVE=1\nLOCKED_HINT=1\n";
         assert_eq!(parse_systemd_session_locked(greeter, 1000), None);
+        let missing_class = "UID=1000\nACTIVE=1\nLOCKED_HINT=0\n";
+        assert_eq!(parse_systemd_session_locked(missing_class, 1000), None);
+        let ssh_tty = "UID=1000\nCLASS=user\nTYPE=tty\nACTIVE=1\nLOCKED_HINT=0\n";
+        assert_eq!(parse_systemd_session_locked(ssh_tty, 1000), None);
     }
 
     #[test]

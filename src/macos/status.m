@@ -8,6 +8,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 
@@ -146,9 +147,18 @@ int macos_status_local_volumes(char mounts_out[][256], uint64_t *used_out, uint6
     if (mounts_out == NULL || used_out == NULL || total_out == NULL || max_entries <= 0) {
         return 0;
     }
-    struct statfs *mnts = NULL;
-    int total_mnts = getmntinfo(&mnts, MNT_NOWAIT);
-    if (total_mnts <= 0 || mnts == NULL) {
+    int total_mnts = getfsstat(NULL, 0, MNT_NOWAIT);
+    if (total_mnts <= 0) {
+        return 0;
+    }
+    struct statfs *mnts = calloc((size_t)total_mnts, sizeof(struct statfs));
+    if (mnts == NULL) {
+        return 0;
+    }
+    total_mnts =
+        getfsstat(mnts, (int)((size_t)total_mnts * sizeof(struct statfs)), MNT_NOWAIT);
+    if (total_mnts <= 0) {
+        free(mnts);
         return 0;
     }
     int32_t seen_a[8];
@@ -189,5 +199,6 @@ int macos_status_local_volumes(char mounts_out[][256], uint64_t *used_out, uint6
             count++;
         }
     }
+    free(mnts);
     return count;
 }
