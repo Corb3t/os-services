@@ -1,6 +1,7 @@
 //! Service 7 (`status`): read-only host telemetry over USB.
 
 mod collect;
+mod platform;
 
 use crate::protocol::{
     StatusCapabilities, StatusCode, StatusConfig, StatusRequest, StatusSnapshot,
@@ -263,5 +264,37 @@ mod tests {
             .any(|r| (1_u32 << r.group_id()) == STATUS_GROUP_TOP_PROCS));
         let msg = codec::service_reply(&ServiceReply::Status(snap)).unwrap();
         assert!(msg.payload.len() - 8 <= STATUS_MAX_JSON);
+    }
+
+    #[test]
+    fn explicit_top_procs_mask_includes_basename_entries_within_cap() {
+        let svc = StatusService::default();
+        let (tx, rx) = mpsc::channel();
+        svc.get(
+            StatusRequest {
+                request_id: 10,
+                group_mask: 0x7f,
+            },
+            true,
+            move |snap| {
+                let _ = tx.send(snap);
+            },
+        );
+        let snap = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(snap.status, StatusCode::Ok);
+        let msg = codec::service_reply(&ServiceReply::Status(snap)).unwrap();
+        assert!(msg.payload.len() - 8 <= STATUS_MAX_JSON);
+        let parsed: serde_json::Value = serde_json::from_slice(&msg.payload[8..]).unwrap();
+        let procs = parsed["topProcs"].as_array().expect("topProcs array");
+        assert!(!procs.is_empty() && procs.len() <= 3);
+        for proc_entry in procs {
+            let name = proc_entry["name"].as_str().unwrap();
+            assert!(!name.contains('/'));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(parsed["thermal"]["state"].is_number());
+            assert!(parsed["power"]["onAc"].is_boolean());
+        }
     }
 }

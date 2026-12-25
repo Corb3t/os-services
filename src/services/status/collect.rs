@@ -1,10 +1,11 @@
 //! Unprivileged host telemetry collection for Service 7 (`status`).
 
+use super::platform;
 use crate::protocol::{
-    StatusCompute, StatusNetworkEntry, StatusPower, StatusProcEntry, StatusRecord,
-    StatusStorageEntry, StatusSystem, StatusThermal, STATUS_GROUPS_DEFAULT, STATUS_GROUP_COMPUTE,
-    STATUS_GROUP_NETWORK, STATUS_GROUP_POWER, STATUS_GROUP_STORAGE, STATUS_GROUP_SYSTEM,
-    STATUS_GROUP_THERMAL, STATUS_GROUP_TOP_PROCS,
+    StatusCompute, StatusNetworkEntry, StatusProcEntry, StatusRecord, StatusStorageEntry,
+    StatusSystem, STATUS_GROUPS_DEFAULT, STATUS_GROUP_COMPUTE, STATUS_GROUP_NETWORK,
+    STATUS_GROUP_POWER, STATUS_GROUP_STORAGE, STATUS_GROUP_SYSTEM, STATUS_GROUP_THERMAL,
+    STATUS_GROUP_TOP_PROCS,
 };
 use std::time::{Duration, Instant};
 
@@ -16,18 +17,23 @@ pub struct CpuSample {
     pub at: Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct NetSample {
+    pub iface: String,
+    pub rx: u64,
+    pub tx: u64,
+    pub at: Instant,
+}
+
 #[derive(Default)]
 pub struct CollectorState {
     pub last_cpu: Option<CpuSample>,
+    pub last_net: Option<NetSample>,
 }
 
 pub fn supported_groups() -> u32 {
     if cfg!(any(target_os = "macos", target_os = "linux")) {
-        STATUS_GROUP_SYSTEM
-            | STATUS_GROUP_COMPUTE
-            | STATUS_GROUP_STORAGE
-            | STATUS_GROUP_NETWORK
-            | STATUS_GROUP_TOP_PROCS
+        STATUS_GROUPS_DEFAULT | STATUS_GROUP_TOP_PROCS
     } else {
         STATUS_GROUP_SYSTEM
     }
@@ -48,28 +54,44 @@ pub fn collect(
         requested & supported
     };
     let mut records = Vec::new();
-    let mut window_ms = 0_u16;
     let mut partial = requested != 0 && (requested & !supported) != 0;
+
+    let want_cpu = (mask & STATUS_GROUP_COMPUTE) != 0;
+    let want_net = (mask & STATUS_GROUP_NETWORK) != 0;
+    let (mut net_entries, primary_iface) = if want_net {
+        collect_network_entries()
+    } else {
+        (Vec::new(), None)
+    };
+    let (cpu_x10, net_rates, window_ms) =
+        sample_rates(state, want_cpu, primary_iface.as_deref(), deadline);
+    if let (Some(first), Some(rates)) = (net_entries.first_mut(), net_rates) {
+        first.rates_bps = Some(rates);
+    }
 
     if (mask & STATUS_GROUP_SYSTEM) != 0 {
         records.push(StatusRecord::System(collect_system()));
     }
-    if (mask & STATUS_GROUP_COMPUTE) != 0 {
-        let (compute, win) = collect_compute(state, deadline);
-        window_ms = win;
-        records.push(StatusRecord::Compute(compute));
+    if want_cpu {
+        records.push(StatusRecord::Compute(StatusCompute {
+            cpu_x10,
+            load1m_x100: read_load1m_x100(),
+            mem_bytes: read_mem_bytes(),
+            mem_pressure: platform::mem_pressure(),
+            gpu_x10: None,
+        }));
     }
     if (mask & STATUS_GROUP_STORAGE) != 0 {
         records.push(StatusRecord::Storage(collect_storage()));
     }
-    if (mask & STATUS_GROUP_NETWORK) != 0 {
-        records.push(StatusRecord::Network(collect_network()));
+    if want_net {
+        records.push(StatusRecord::Network(net_entries));
     }
     if (mask & STATUS_GROUP_POWER) != 0 {
-        records.push(StatusRecord::Power(StatusPower::default()));
+        records.push(StatusRecord::Power(platform::power()));
     }
     if (mask & STATUS_GROUP_THERMAL) != 0 {
-        records.push(StatusRecord::Thermal(StatusThermal::default()));
+        records.push(StatusRecord::Thermal(platform::thermal()));
     }
     if (mask & STATUS_GROUP_TOP_PROCS) != 0 {
         if Instant::now() < deadline {
@@ -82,61 +104,117 @@ pub fn collect(
 }
 
 fn collect_system() -> StatusSystem {
+    let (session_locked, sensitive_context) = platform::session_flags();
     StatusSystem {
         uptime_sec: read_uptime_sec(),
-        session_locked: None,
-        sensitive_context: None,
+        session_locked,
+        sensitive_context,
         hostname: read_hostname(),
         os_version: read_os_version(),
     }
 }
 
-fn collect_compute(state: &mut CollectorState, deadline: Instant) -> (StatusCompute, u16) {
-    let (cpu_x10, window_ms) = sample_cpu_pct(state, deadline);
-    let compute = StatusCompute {
-        cpu_x10,
-        load1m_x100: read_load1m_x100(),
-        mem_bytes: read_mem_bytes(),
-        mem_pressure: None,
-        gpu_x10: None,
-    };
-    (compute, window_ms)
-}
+fn sample_rates(
+    state: &mut CollectorState,
+    want_cpu: bool,
+    primary_iface: Option<&str>,
+    deadline: Instant,
+) -> (Option<u16>, Option<(u64, u64)>, u16) {
+    let cpu1 = want_cpu.then(read_cpu_sample).flatten();
+    let net1 = primary_iface.and_then(|iface| {
+        platform::iface_bytes(iface).map(|(rx, tx)| NetSample {
+            iface: iface.to_owned(),
+            rx,
+            tx,
+            at: Instant::now(),
+        })
+    });
+    let mut cpu_out = cpu1.and_then(|c| warm_cpu_delta(state.last_cpu, c));
+    let mut net_out = net1
+        .as_ref()
+        .and_then(|n| warm_net_delta(state.last_net.as_ref(), n));
 
-fn sample_cpu_pct(state: &mut CollectorState, deadline: Instant) -> (Option<u16>, u16) {
-    let Some(first) = read_cpu_sample() else {
-        return (None, 0);
-    };
-    if let Some(prev) = state.last_cpu {
-        let elapsed = first.at.saturating_duration_since(prev.at);
-        if elapsed >= Duration::from_millis(50) && elapsed <= Duration::from_secs(60) {
-            state.last_cpu = Some(first);
-            return compute_cpu_delta(prev, first, elapsed);
-        }
-    }
-    // Cold pull: take a short 100 ms delta if time_limit allows.
+    let need_sleep = (cpu1.is_some() && cpu_out.is_none()) || (net1.is_some() && net_out.is_none());
     let wait = Duration::from_millis(100);
-    if Instant::now() + wait < deadline {
+    if need_sleep && Instant::now() + wait < deadline {
         std::thread::sleep(wait);
-        if let Some(second) = read_cpu_sample() {
-            let elapsed = second.at.saturating_duration_since(first.at);
-            state.last_cpu = Some(second);
-            return compute_cpu_delta(first, second, elapsed);
+        if let (Some(c1), Some(c2)) = (cpu1, want_cpu.then(read_cpu_sample).flatten()) {
+            let elapsed = c2.at.saturating_duration_since(c1.at);
+            cpu_out = compute_cpu_delta(c1, c2, elapsed);
+            state.last_cpu = Some(c2);
+        }
+        if let (Some(n1), Some(iface)) = (net1.as_ref(), primary_iface) {
+            if let Some((rx, tx)) = platform::iface_bytes(iface) {
+                let n2 = NetSample {
+                    iface: iface.to_owned(),
+                    rx,
+                    tx,
+                    at: Instant::now(),
+                };
+                net_out = compute_net_delta(n1, &n2);
+                state.last_net = Some(n2);
+            }
+        }
+    } else {
+        if let Some(c1) = cpu1 {
+            state.last_cpu = Some(c1);
+        }
+        if let Some(n1) = net1 {
+            state.last_net = Some(n1);
         }
     }
-    state.last_cpu = Some(first);
-    (None, 0)
+    let window_ms = cpu_out
+        .map(|v| v.1)
+        .or_else(|| net_out.map(|v| v.2))
+        .unwrap_or(0);
+    (
+        cpu_out.map(|v| v.0),
+        net_out.map(|(rx, tx, _)| (rx, tx)),
+        window_ms,
+    )
 }
 
-fn compute_cpu_delta(prev: CpuSample, cur: CpuSample, elapsed: Duration) -> (Option<u16>, u16) {
+fn warm_cpu_delta(prev: Option<CpuSample>, cur: CpuSample) -> Option<(u16, u16)> {
+    let prev = prev?;
+    let elapsed = cur.at.saturating_duration_since(prev.at);
+    if elapsed < Duration::from_millis(50) || elapsed > Duration::from_secs(60) {
+        return None;
+    }
+    compute_cpu_delta(prev, cur, elapsed)
+}
+
+fn warm_net_delta(prev: Option<&NetSample>, cur: &NetSample) -> Option<(u64, u64, u16)> {
+    let prev = prev?;
+    if prev.iface != cur.iface {
+        return None;
+    }
+    let elapsed = cur.at.saturating_duration_since(prev.at);
+    if elapsed < Duration::from_millis(50) || elapsed > Duration::from_secs(60) {
+        return None;
+    }
+    compute_net_delta(prev, cur)
+}
+
+fn compute_cpu_delta(prev: CpuSample, cur: CpuSample, elapsed: Duration) -> Option<(u16, u16)> {
     let dt = cur.total.saturating_sub(prev.total);
     let da = cur.active.saturating_sub(prev.active);
     let win = u16::try_from(elapsed.as_millis()).unwrap_or(u16::MAX);
     if dt == 0 {
-        return (None, 0);
+        return None;
     }
     let pct_x10 = ((da.saturating_mul(1000)) / dt).min(1000) as u16;
-    (Some(pct_x10), win)
+    Some((pct_x10, win))
+}
+
+fn compute_net_delta(prev: &NetSample, cur: &NetSample) -> Option<(u64, u64, u16)> {
+    let ms = cur.at.saturating_duration_since(prev.at).as_millis() as u64;
+    if ms == 0 {
+        return None;
+    }
+    let rx_bps = cur.rx.saturating_sub(prev.rx).saturating_mul(1000) / ms;
+    let tx_bps = cur.tx.saturating_sub(prev.tx).saturating_mul(1000) / ms;
+    let win = u16::try_from(ms).unwrap_or(u16::MAX);
+    Some((rx_bps, tx_bps, win))
 }
 
 #[cfg(unix)]
@@ -431,31 +509,36 @@ fn collect_storage() -> Vec<StatusStorageEntry> {
 }
 
 #[cfg(unix)]
-fn collect_network() -> Vec<StatusNetworkEntry> {
+fn collect_network_entries() -> (Vec<StatusNetworkEntry>, Option<String>) {
+    let default_name = platform::default_iface();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
-        return Vec::new();
+        return (Vec::new(), default_name);
     }
-    let mut entries = Vec::new();
+    let mut found: Vec<(String, StatusNetworkEntry)> = Vec::new();
     let mut cur = head;
-    while !cur.is_null() && entries.len() < 3 {
+    while !cur.is_null() {
         let ifa = unsafe { &*cur };
-        if let Some(entry) = parse_ifaddr(ifa) {
-            if !entries
-                .iter()
-                .any(|e: &StatusNetworkEntry| e.ip == entry.ip)
-            {
-                entries.push(entry);
+        if let Some((name, entry)) = parse_ifaddr(ifa, default_name.as_deref()) {
+            if !found.iter().any(|(_, e)| e.ip == entry.ip) {
+                found.push((name, entry));
             }
         }
         cur = ifa.ifa_next;
     }
     unsafe { libc::freeifaddrs(head) };
-    entries
+    found.sort_by_key(|(_, e)| !e.default_route);
+    found.truncate(3);
+    let primary = found.first().map(|(name, _)| name.clone()).or(default_name);
+    let entries = found.into_iter().map(|(_, e)| e).collect();
+    (entries, primary)
 }
 
 #[cfg(unix)]
-fn parse_ifaddr(ifa: &libc::ifaddrs) -> Option<StatusNetworkEntry> {
+fn parse_ifaddr(
+    ifa: &libc::ifaddrs,
+    default_name: Option<&str>,
+) -> Option<(String, StatusNetworkEntry)> {
     let flags = ifa.ifa_flags as i32;
     if (flags & libc::IFF_UP) == 0 || (flags & libc::IFF_LOOPBACK) != 0 || ifa.ifa_addr.is_null() {
         return None;
@@ -470,7 +553,8 @@ fn parse_ifaddr(ifa: &libc::ifaddrs) -> Option<StatusNetworkEntry> {
     };
     let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
         .to_str()
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     let iface_type =
         if name.starts_with("utun") || name.starts_with("tun") || name.starts_with("wg") {
             4
@@ -481,18 +565,19 @@ fn parse_ifaddr(ifa: &libc::ifaddrs) -> Option<StatusNetworkEntry> {
         } else {
             0
         };
-    Some(StatusNetworkEntry {
+    let entry = StatusNetworkEntry {
         iface_type,
         link_up: (flags & libc::IFF_RUNNING) != 0,
-        default_route: false,
+        default_route: default_name == Some(name.as_str()),
         rates_bps: None,
         ip: Some(ip),
-    })
+    };
+    Some((name, entry))
 }
 
 #[cfg(not(unix))]
-fn collect_network() -> Vec<StatusNetworkEntry> {
-    Vec::new()
+fn collect_network_entries() -> (Vec<StatusNetworkEntry>, Option<String>) {
+    (Vec::new(), None)
 }
 
 #[cfg(unix)]

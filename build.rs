@@ -10,6 +10,7 @@ fn main() {
             "src/macos/event_loop.m",
             "src/macos/message.m",
             "src/macos/pasteboard.m",
+            "src/macos/status.m",
         ];
         cc::Build::new().files(sources).compile("macos_helpers");
         let capture = "src/macos/screen_capture.m";
@@ -19,10 +20,13 @@ fn main() {
             .compile("macos_screen_capture");
         let frameworks = [
             "AppKit",
+            "Carbon",
             "CoreFoundation",
             "CoreMedia",
             "CoreVideo",
+            "IOKit",
             "ScreenCaptureKit",
+            "SystemConfiguration",
             "VideoToolbox",
         ];
         for framework in frameworks {
